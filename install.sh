@@ -242,17 +242,34 @@ ensure_host_nginx() {
   ok "nginx present ($ngconf)"
 }
 
+AGENT_ENV=/etc/nginx-webui-agent.env
+
 ensure_host_agent() {
   info "Installing the host control agent so the container can manage"
   info "the HOST nginx (PID namespaces block direct signals; see README)."
+  # Shared token: required on every agent request. Keep an existing one so
+  # re-running the installer doesn't break a running container.
+  AGENT_TOKEN=""
+  if sudo test -f "$AGENT_ENV"; then
+    AGENT_TOKEN="$(sudo sed -n 's/^AGENT_TOKEN=//p' "$AGENT_ENV" | tail -n1)"
+  fi
+  [ -n "$AGENT_TOKEN" ] || AGENT_TOKEN="$(random_secret)"
+  # Listen on the docker0 address: containers reach it as host.docker.internal,
+  # the LAN does not. Fall back to all interfaces (the token still applies).
+  AGENT_BIND="$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+  [ -n "$AGENT_BIND" ] || { AGENT_BIND="0.0.0.0"; warn "docker0 not found; the agent will listen on all interfaces (token required)."; }
+  printf 'AGENT_TOKEN=%s\nAGENT_BIND=%s\n' "$AGENT_TOKEN" "$AGENT_BIND" | sudo tee "$AGENT_ENV" >/dev/null
+  sudo chmod 600 "$AGENT_ENV"
+
   sudo cp "$DIR/host_agent.py" /usr/local/bin/nginx-webui-host-agent.py
   sudo chmod 755 /usr/local/bin/nginx-webui-host-agent.py
   sudo cp "$DIR/nginx-webui-host-agent.service" /etc/systemd/system/
   sudo systemctl daemon-reload
-  sudo systemctl enable --now nginx-webui-host-agent >/dev/null 2>&1
+  sudo systemctl enable nginx-webui-host-agent >/dev/null 2>&1
+  sudo systemctl restart nginx-webui-host-agent >/dev/null 2>&1
   sleep 1
-  if curl -fsS http://127.0.0.1:9401/status >/dev/null 2>&1; then
-    ok "Host control agent active on :9401 (binds 0.0.0.0 for containers)"
+  if curl -fsS -H "X-Agent-Token: $AGENT_TOKEN" "http://$( [ "$AGENT_BIND" = 0.0.0.0 ] && echo 127.0.0.1 || echo "$AGENT_BIND"):9401/status" >/dev/null 2>&1; then
+    ok "Host control agent active on $AGENT_BIND:9401 (token required)"
   else
     warn "Agent installed but not answering yet. Check: sudo systemctl status nginx-webui-host-agent"
   fi
@@ -324,6 +341,7 @@ LOG_FILE=
 # Status/control are provided by the host control agent (installed above).
 NGINX_STATUS_URL=
 NGINX_CTL_URL=http://host.docker.internal:9401
+NGINX_CTL_TOKEN=$AGENT_TOKEN
 EOF
 
   info "Starting the web UI container (pulls the image on first run)"

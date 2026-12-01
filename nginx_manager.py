@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -37,15 +36,21 @@ _IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def _sudo():
-    return "" if _IS_ROOT else "sudo "
+    return [] if _IS_ROOT else ["sudo", "-n"]
 
 
 def _run(cmd, timeout=TIMEOUT):
+    """Run a command given as an argument list. Never through a shell: site
+    and certificate names end up in paths, and must not be shell syntax."""
+    if isinstance(cmd, str):
+        raise TypeError("_run takes an argument list, not a shell string")
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return r.stdout.strip(), r.stderr.strip(), r.returncode
     except subprocess.TimeoutExpired:
         raise RuntimeError("Command timed out")
+    except FileNotFoundError:
+        return "", f"command not found: {cmd[0]}", 127
 
 
 def _read_file(path):
@@ -54,22 +59,41 @@ def _read_file(path):
     except FileNotFoundError:
         return ""
     except PermissionError:
-        out, _, _ = _run(f"{_sudo()}cat {path}")
+        out, _, _ = _run(_sudo() + ["cat", "--", str(path)])
         return out
 
 
-def _write_file(path, content):
-    tmp = f"/tmp/nginx_ui_{os.getpid()}.conf"
-    Path(tmp).write_text(content)
+def _write_file(path, content, mode=None):
+    """Write a file. mode (e.g. 0o600 for private keys) is applied before any
+    content is written, so a secret is never briefly world-readable."""
+    path = str(path)
     try:
-        Path(path).write_text(content)
+        if mode is None:
+            Path(path).write_text(content)
+        else:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            if hasattr(os, "fchmod"):   # also tightens a file that already existed
+                os.fchmod(fd, mode)
+            with os.fdopen(fd, "w") as f:
+                f.write(content)
+            if not hasattr(os, "fchmod"):
+                os.chmod(path, mode)
+        return
     except PermissionError:
-        _run(f"{_sudo()}cp {tmp} {path}", timeout=15)
-        _run(f"{_sudo()}chmod 644 {path}", timeout=15)
+        pass
+    # Unprivileged: stage in a private temp file (mkstemp is 0600) and copy with sudo.
+    fd, tmp = tempfile.mkstemp(prefix="nginx-ui-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        _, err, rc = _run(_sudo() + ["cp", "--", tmp, path], timeout=15)
+        if rc != 0:
+            raise RuntimeError(err or f"could not write {path}")
+        _run(_sudo() + ["chmod", oct(mode or 0o644)[2:], "--", path], timeout=15)
     finally:
         try:
             os.unlink(tmp)
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -82,8 +106,14 @@ def _process_alive(pid):
         return False
     if os.path.exists(f"/proc/{pid}"):
         return True
-    _, _, rc = _run(f"kill -0 {shlex.quote(pid)}")
+    if not str(pid).isdigit():
+        return False
+    _, _, rc = _run(["kill", "-0", str(pid)])
     return rc == 0
+
+
+# Shared secret for the host agent (AGENT_TOKEN on the host side).
+NGINX_CTL_TOKEN = os.environ.get("NGINX_CTL_TOKEN", "").strip()
 
 
 def _host_probe(action, method="POST", timeout=20):
@@ -94,6 +124,8 @@ def _host_probe(action, method="POST", timeout=20):
     else:
         req = urllib.request.Request(url, method="POST", data=b"{}")
         req.add_header("Content-Type", "application/json")
+    if NGINX_CTL_TOKEN:
+        req.add_header("X-Agent-Token", NGINX_CTL_TOKEN)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace") or "{}")
@@ -122,7 +154,7 @@ def status():
 
 def _status_local():
     version = ""
-    out, err, _ = _run("nginx -v")
+    out, err, _ = _run(["nginx", "-v"])
     version = (err or out).strip().replace("nginx version:", "").replace("nginx/", "", 1).strip()
 
     pid_path = Path(NGINX_PIDFILE)
@@ -137,12 +169,12 @@ def _status_local():
 
     workers = 0
     try:
-        workers = int(_run("pgrep -fc 'nginx: worker'")[0] or 0)
+        workers = int(_run(["pgrep", "-fc", "nginx: worker"])[0] or 0)
     except (ValueError, RuntimeError):
         workers = 0
 
     config = ""
-    out, _, _ = _run("nginx -T 2>/dev/null")
+    out, _, _ = _run(["nginx", "-T"])
     m = re.search(r"configuration file: (\S+)", out)
     if m:
         config = m.group(1)
@@ -189,7 +221,7 @@ def check_config():
     if NGINX_CTL_URL:
         p = _host_probe("check")
         return {"valid": bool(p.get("ok") or p.get("valid")), "output": p.get("output", ""), "error": p.get("error", "")}
-    out, err, rc = _run(f"{_sudo()}nginx -t -c {shlex.quote(NGINX_CONF)}")
+    out, err, rc = _run(_sudo() + ["nginx", "-t", "-c", NGINX_CONF])
     return {"valid": rc == 0, "output": out, "error": err}
 
 
@@ -199,19 +231,25 @@ def reload():
         if not p.get("ok"):
             raise RuntimeError(p.get("error") or "nginx reload failed on host")
         return {"output": p.get("output", ""), "message": "nginx reloaded via host agent"}
-    out, err, rc = _run(f"{_sudo()}nginx -s reload")
+    out, err, rc = _run(_sudo() + ["nginx", "-s", "reload"])
     if rc != 0:
         raise RuntimeError(err or out or "nginx reload failed")
     return {"output": out, "message": "nginx reloaded"}
 
 
 def restart():
+    # Restarting with a broken config stops nginx and leaves every site down,
+    # while a failed test keeps the running master on the previous config.
+    check = check_config()
+    if not check["valid"]:
+        raise RuntimeError("nginx -t failed; not restarting (nginx keeps running with the "
+                           "previous config):\n" + (check.get("error") or check.get("output") or ""))
     if NGINX_CTL_URL:
         p = _host_probe("restart")
         if not p.get("ok"):
             raise RuntimeError(p.get("error") or "nginx restart failed on host")
         return {"output": p.get("output", ""), "message": "nginx restarted via host agent"}
-    out, err, rc = _run(f"{_sudo()}systemctl restart nginx")
+    out, err, rc = _run(_sudo() + ["systemctl", "restart", "nginx"])
     if rc != 0:
         raise RuntimeError(err or out or "nginx restart failed")
     return {"output": out, "message": "nginx restarted"}
@@ -277,8 +315,22 @@ def _sites_enabled_dir():
 
 
 def _safe_site_name(name):
-    if not name or name in (".", "..") or "/" in name or "\\" in name:
+    """Names of EXISTING files: anything that stays inside the directory."""
+    if not isinstance(name, str) or not name or name in (".", "..") or "/" in name \
+            or "\\" in name or "\x00" in name:
         raise RuntimeError("Invalid site name")
+    return name
+
+
+# Names this app CREATES (new sites, renames, certificates): plain filename
+# characters only, so they are harmless in paths, logs and HTML/JS.
+_NEW_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
+def _new_name(name, what="site"):
+    if not isinstance(name, str) or not _NEW_NAME_RE.match(name):
+        raise RuntimeError(f"Invalid {what} name: use letters, digits, '.', '-' and '_' "
+                           "(must not start with '.' or '-')")
     return name
 
 
@@ -366,7 +418,8 @@ def update_site(name, content=None, domain=None, upstream=None, port=80, http_po
                 new_name=None, tls=None, cert=None, key=None, redirect_http=None,
                 client_max_body_size=None, proxy_read_timeout=None):
     """Update a site from raw content or wizard fields; optionally rename the file."""
-    new_name = _safe_site_name(new_name) if new_name not in (None, "") else None
+    name = _safe_site_name(name)
+    new_name = _new_name(new_name) if new_name not in (None, "") else None
     if new_name and new_name != name:
         if (_sites_available_dir() / new_name).exists():
             raise RuntimeError(f"Site {new_name} already exists")
@@ -413,7 +466,7 @@ def _rename_site(old, new):
     try:
         old_path.rename(new_path)
     except PermissionError:
-        _run(f"{_sudo()}mv {shlex.quote(str(old_path))} {shlex.quote(str(new_path))}")
+        _run(_sudo() + ["mv", "--", str(old_path), str(new_path)])
     old_link, new_link = enabled / old, enabled / new
     if old_link.exists() or old_link.is_symlink():
         _unlink(old_link)
@@ -451,7 +504,7 @@ def _link(src, dst):
     try:
         os.symlink(src, dst)
     except PermissionError:
-        _run(f"{_sudo()}ln -s {shlex.quote(str(src))} {shlex.quote(str(dst))}")
+        _run(_sudo() + ["ln", "-s", "--", str(src), str(dst)])
     except FileExistsError:
         pass
 
@@ -460,7 +513,7 @@ def _unlink(path):
     try:
         os.unlink(path)
     except PermissionError:
-        _run(f"{_sudo()}rm -f {shlex.quote(str(path))}")
+        _run(_sudo() + ["rm", "-f", "--", str(path)])
 
 
 # ── Server-block generation (reverse proxy wizard) ──────────────────────────
@@ -497,18 +550,52 @@ server {{
 """
 
 
+# Form fields are pasted into nginx syntax, so each must be a single token
+# with no ';', '{', '}', quotes or whitespace (those would end the directive
+# and let a field add or break other directives).
+_DOMAIN_RE = re.compile(r"^(\*\.)?[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*\.?$")
+_UPSTREAM_RE = re.compile(r"^https?://[A-Za-z0-9._~:\[\]%-]+(/[A-Za-z0-9._~/%:@!$&()*+,=-]*)?$")
+_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/@+,=-]+$")
+_SIZE_RE = re.compile(r"^\d+[kKmMgG]?$")
+_TIME_RE = re.compile(r"^\d+(ms|s|m|h|d|w|M|y)?$")
+
+
+def _port(value, what):
+    try:
+        p = int(value)
+    except (TypeError, ValueError):
+        raise RuntimeError(f"Invalid {what}: must be a number")
+    if not 1 <= p <= 65535:
+        raise RuntimeError(f"Invalid {what}: must be 1-65535")
+    return p
+
+
 def make_server_block(domain, upstream, port=80, http_port=80, websocket=False, tls=False,
                       cert=None, key=None, redirect_http=False,
                       client_max_body_size=None, proxy_read_timeout=None):
     domain = (domain or "").strip().lower()
-    if not domain or re.search(r"\s", domain):
-        raise RuntimeError("Invalid domain")
+    if not domain or len(domain) > 253 or not _DOMAIN_RE.match(domain):
+        raise RuntimeError("Invalid domain (e.g. app.example.com or *.example.com)")
+    upstream = (upstream or "http://127.0.0.1:3000").strip()
+    if not _UPSTREAM_RE.match(upstream):
+        raise RuntimeError("Invalid upstream: use http(s)://host:port[/path] with no spaces, ';', '{' or quotes")
+    port = _port(port or 80, "port")
+    http_port = _port(http_port or 80, "HTTP port")
+    client_max_body_size = (str(client_max_body_size).strip() if client_max_body_size not in (None, "") else None)
+    if client_max_body_size and not _SIZE_RE.match(client_max_body_size):
+        raise RuntimeError("Invalid max upload size (e.g. 10m, 512k, 1g)")
+    proxy_read_timeout = (str(proxy_read_timeout).strip() if proxy_read_timeout not in (None, "") else None)
+    if proxy_read_timeout and not _TIME_RE.match(proxy_read_timeout):
+        raise RuntimeError("Invalid upstream timeout (e.g. 60s, 5m)")
     tls = bool(tls)
     if tls:
         cert = (cert or "").strip()
         key = (key or "").strip()
         if not cert or not key:
             raise RuntimeError("Certificate and key paths are required for TLS")
+        for label, value in (("certificate", cert), ("key", key)):
+            if not _PATH_RE.match(value):
+                raise RuntimeError(f"Invalid {label} path: must be an absolute path with no spaces, ';' or quotes")
     upgrade = ("        proxy_set_header Upgrade $http_upgrade;\n"
                "        proxy_set_header Connection 'upgrade';") if websocket else ""
     timeout = (f"        proxy_read_timeout {proxy_read_timeout};") if proxy_read_timeout else ""
@@ -517,21 +604,21 @@ def make_server_block(domain, upstream, port=80, http_port=80, websocket=False, 
     inline = "\n".join(x for x in (ssl_extra, cmb) if x)
     try:
         body = _PROXY_TEMPLATE.format(
-            domain=domain, upstream=upstream or "http://127.0.0.1:3000",
-            port=int(port) or 80, ssl=" ssl" if tls else "",
+            domain=domain, upstream=upstream,
+            port=port, ssl=" ssl" if tls else "",
             body=inline, timeout=timeout, upgrade=upgrade,
         )
     except (ValueError, KeyError) as e:
         raise RuntimeError(f"Invalid server-block parameters: {e}")
     if tls and redirect_http:
-        body = _REDIRECT_TEMPLATE.format(domain=domain, port=int(http_port) or 80) + "\n" + body
+        body = _REDIRECT_TEMPLATE.format(domain=domain, port=http_port) + "\n" + body
     return body
 
 
 def create_site(name, domain, upstream, port=80, http_port=80, websocket=False, overwrite=False,
                 tls=False, cert=None, key=None, redirect_http=False,
                 client_max_body_size=None, proxy_read_timeout=None):
-    name = _safe_site_name(name or domain)
+    name = _new_name(name or domain)
     path = _sites_available_dir() / name
     if path.exists() and not overwrite:
         raise RuntimeError(f"Site {name} already exists")
@@ -558,14 +645,14 @@ _PEM_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
 
 
 def _ssl_name_ok(name):
-    return bool(name) and name != "." and name != ".." and "/" not in name and "\\" not in name
+    return isinstance(name, str) and bool(_NEW_NAME_RE.match(name))
 
 
 def _mkdir_p(path):
     try:
         Path(path).mkdir(parents=True, exist_ok=True)
     except PermissionError:
-        _run(f"{_sudo()}mkdir -p {shlex.quote(str(path))}")
+        _run(_sudo() + ["mkdir", "-p", "--", str(path)])
 
 
 def _rmtree(path):
@@ -575,7 +662,7 @@ def _rmtree(path):
     except FileNotFoundError:
         pass
     except PermissionError:
-        _run(f"{_sudo()}rm -rf {shlex.quote(str(path))}")
+        _run(_sudo() + ["rm", "-rf", "--", str(path)])
 
 
 def _load_ssl_store():
@@ -591,55 +678,102 @@ def _load_ssl_store():
     return {}
 
 
+# Private keys never go into the store JSON and are never returned by the
+# API: they live only in SSL_CERTS_DIR/<name>/privkey.pem, mode 600 (nginx's
+# master process reads them as root).
+_SECRET_FIELDS = ("key_content",)
+
+
+def _strip_secrets(entry):
+    return {k: v for k, v in entry.items() if k not in _SECRET_FIELDS}
+
+
 def _save_ssl_store(entries):
-    payload = json.dumps(entries, indent=2)
+    payload = json.dumps({n: _strip_secrets(e) for n, e in entries.items()}, indent=2)
     dirpath = Path(SSL_STORE_FILE).parent
     dirpath.mkdir(parents=True, exist_ok=True)
     if _IS_ROOT:
         tmp = dirpath / f".ssl.{os.getpid()}.tmp"
-        tmp.write_text(payload)
+        _write_file(tmp, payload, mode=0o600)
         tmp.replace(SSL_STORE_FILE)
     else:
-        _write_file(SSL_STORE_FILE, payload)
+        _write_file(SSL_STORE_FILE, payload, mode=0o600)
 
 
-def _ssl_from_content(name, cert_content, key_content):
-    """Write pasted PEM to SSL_CERTS_DIR/<name>/ and return the stored entry."""
+def _ssl_from_content(name, cert_content, key_content, existing=None):
+    """Write pasted PEM to SSL_CERTS_DIR/<name>/ and return the stored entry.
+
+    When updating a pasted certificate, key_content may be empty: the key
+    already on disk is kept (the browser never receives it, so it can't
+    send it back)."""
     cert_content = (cert_content or "").strip()
     key_content = (key_content or "").strip()
-    if not cert_content or not key_content:
+    d = Path(SSL_CERTS_DIR) / name
+    key_path = d / "privkey.pem"
+    keep_key = (not key_content and existing and existing.get("mode") == "content"
+                and Path(existing.get("key", "")).is_file())
+    if not cert_content or not (key_content or keep_key):
         raise RuntimeError("Both certificate and key content are required")
     if not _PEM_CERT_RE.search(cert_content):
         raise RuntimeError("Certificate content does not look like a PEM certificate")
-    if not _PEM_KEY_RE.search(key_content):
+    if key_content and not _PEM_KEY_RE.search(key_content):
         raise RuntimeError("Key content does not look like a PEM private key")
-    d = Path(SSL_CERTS_DIR) / name
     _mkdir_p(d)
     cert_path = d / "fullchain.pem"
-    key_path = d / "privkey.pem"
-    _write_file(str(cert_path), cert_content + "\n")
-    _write_file(str(key_path), key_content + "\n")
-    return {
-        "cert": str(cert_path), "key": str(key_path),
-        "mode": "content", "cert_content": cert_content, "key_content": key_content,
-    }
+    _write_file(str(cert_path), cert_content + "\n", mode=0o644)
+    if key_content:
+        _write_file(str(key_path), key_content + "\n", mode=0o600)
+    elif Path(existing["key"]) != key_path:
+        _write_file(str(key_path), _read_file(existing["key"]), mode=0o600)
+    return {"cert": str(cert_path), "key": str(key_path), "mode": "content",
+            "cert_content": cert_content}
+
+
+def harden_ssl_store():
+    """Fix stores written by older releases: drop stored private keys and make
+    pasted key files owner-only. Safe to run repeatedly."""
+    path = Path(SSL_STORE_FILE)
+    if not path.is_file():
+        return False
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    store = _load_ssl_store()
+    leaked = isinstance(raw, dict) and any(
+        isinstance(e, dict) and any(f in e for f in _SECRET_FIELDS) for e in raw.values())
+    for entry in store.values():
+        if entry.get("mode") == "content" and entry.get("key"):
+            try:
+                os.chmod(entry["key"], 0o600)
+            except OSError:
+                pass
+    if leaked:
+        _save_ssl_store(store)
+    else:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return leaked
 
 
 def ssl_certs():
-    return [{"name": name, **entry} for name, entry in sorted(_load_ssl_store().items())]
+    return [{"name": name, **_strip_secrets(entry)} for name, entry in sorted(_load_ssl_store().items())]
 
 
 def get_ssl(name):
     entry = _load_ssl_store().get(name)
     if not entry:
         raise RuntimeError(f"Certificate '{name}' not found")
-    return {"name": name, **entry}
+    return {"name": name, **_strip_secrets(entry)}
 
 
 def add_ssl(name, cert=None, key=None, cert_content=None, key_content=None):
     name = (name or "").strip()
     if not _ssl_name_ok(name):
-        raise RuntimeError("Certificate name may not be empty, '.', '..' or contain '/' or '\\\\'")
+        raise RuntimeError("Invalid certificate name: use letters, digits, '.', '-' and '_' "
+                           "(must not start with '.' or '-')")
     use_content = bool((cert_content or "").strip() or (key_content or "").strip())
     if use_content:
         entry = _ssl_from_content(name, cert_content, key_content)
@@ -654,7 +788,7 @@ def add_ssl(name, cert=None, key=None, cert_content=None, key_content=None):
         raise RuntimeError(f"Certificate '{name}' already exists")
     store[name] = entry
     _save_ssl_store(store)
-    return {"name": name, **entry}
+    return {"name": name, **_strip_secrets(entry)}
 
 
 def update_ssl(name, cert=None, key=None, cert_content=None, key_content=None):
@@ -663,7 +797,7 @@ def update_ssl(name, cert=None, key=None, cert_content=None, key_content=None):
         raise RuntimeError(f"Certificate '{name}' not found")
     use_content = bool((cert_content or "").strip() or (key_content or "").strip())
     if use_content:
-        entry = _ssl_from_content(name, cert_content, key_content)
+        entry = _ssl_from_content(name, cert_content, key_content, existing=store[name])
     else:
         cert = (cert or "").strip()
         key = (key or "").strip()
@@ -672,7 +806,7 @@ def update_ssl(name, cert=None, key=None, cert_content=None, key_content=None):
         entry = {"cert": cert, "key": key}
     store[name] = entry
     _save_ssl_store(store)
-    return {"name": name, **entry}
+    return {"name": name, **_strip_secrets(entry)}
 
 
 def delete_ssl(name):
@@ -690,13 +824,16 @@ def delete_ssl(name):
 
 def get_logs(lines=100, query=""):
     out = ""
-    candidates = []
+    try:
+        n = str(max(1, min(int(lines), 10000)))
+    except (TypeError, ValueError):
+        n = "100"
     if LOG_FILE:
-        candidates = [("LOG_FILE", f"tail -n {lines} {LOG_FILE} 2>/dev/null")]
+        candidates = [("LOG_FILE", ["tail", "-n", n, "--", LOG_FILE])]
     else:
         candidates = [
-            ("error.log", f"tail -n {lines} /var/log/nginx/error.log 2>/dev/null"),
-            ("access.log", f"tail -n {lines} /var/log/nginx/access.log 2>/dev/null"),
+            ("error.log", ["tail", "-n", n, "--", "/var/log/nginx/error.log"]),
+            ("access.log", ["tail", "-n", n, "--", "/var/log/nginx/access.log"]),
         ]
     for name, cmd in candidates:
         o, _, _ = _run(cmd)
@@ -730,43 +867,72 @@ def backup_data():
 def restore_backup(data, apply_check=True):
     """Apply a backup tarball; validate with nginx -t and roll back on failure."""
     base = Path(NGINX_CONF_DIR).resolve()
-    originals = {}
+    originals = {}   # rel -> previous content, for files that existed
+    created = []     # files the restore added (removed again on rollback)
     written = []
 
     try:
         tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
     except tarfile.TarError as e:
         raise RuntimeError(f"Invalid backup archive: {e}")
-    with tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            rel = member.name
-            if rel.startswith("nginx-config/"):
-                rel = rel[len("nginx-config/"):]
-            rel = rel.lstrip("/")
-            if not rel or ".." in rel:
-                continue
-            target = (base / rel).resolve()
-            if base != target and base not in target.parents:
-                continue
-            content = tf.extractfile(member).read().decode("utf-8", errors="replace")
-            if target.exists() and rel not in originals:
-                originals[rel] = Path(target).read_text()
-            _write_file(target, content)
-            written.append(rel)
+
+    def _rollback():
+        failed = []
+        for rel, content in originals.items():
+            try:
+                _write_file((base / rel).resolve(), content)
+            except Exception:
+                failed.append(rel)
+        for target in created:
+            try:
+                _unlink(target)
+            except Exception:
+                failed.append(str(target))
+        return failed
+
+    try:
+        with tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                rel = member.name
+                if rel.startswith("nginx-config/"):
+                    rel = rel[len("nginx-config/"):]
+                rel = rel.lstrip("/")
+                if not rel or ".." in rel:
+                    continue
+                target = (base / rel).resolve()
+                if base != target and base not in target.parents:
+                    continue
+                content = tf.extractfile(member).read().decode("utf-8", errors="replace")
+                if rel in originals or target in created:
+                    pass
+                elif target.exists():
+                    originals[rel] = _read_file(target)
+                else:
+                    created.append(target)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                # Private keys and the SSL store stay owner-only.
+                secret = target.name.endswith(".key") or target.name.startswith("privkey") \
+                    or str(target) == str(Path(SSL_STORE_FILE).resolve())
+                _write_file(target, content, mode=0o600 if secret else None)
+                written.append(rel)
+    except Exception as e:
+        failed = _rollback()
+        raise RuntimeError(f"Restore failed while writing files ({e}); "
+                           + ("rollback incomplete for: " + ", ".join(failed) if failed
+                              else "previous config restored."))
 
     if apply_check:
         check = check_config()
         if not check["valid"]:
-            for rel, content in originals.items():
-                try:
-                    _write_file((base / rel).resolve(), content)
-                except Exception:
-                    pass
-            raise RuntimeError(f"Restore failed nginx -t; previous config restored. {check['error'] or check['output']}")
+            failed = _rollback()
+            note = ("rollback incomplete for: " + ", ".join(failed) if failed
+                    else "previous config restored and files added by the backup removed.")
+            raise RuntimeError(f"Restore failed nginx -t; {note} {check['error'] or check['output']}")
 
-    return {"files": len(written), "check": "skipped" if not apply_check else "ok"}
+    return {"files": len(written), "added": len(created),
+            "check": "skipped" if not apply_check else "ok"}
 
 
 _applied = []

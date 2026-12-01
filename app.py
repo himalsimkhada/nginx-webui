@@ -6,7 +6,9 @@ No templates, no static files — the webui facade talks to this over HTTP.
 """
 import base64
 import binascii
+import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -16,12 +18,31 @@ from flask import Flask, Response, jsonify, request
 import metrics
 import nginx_manager as mgr
 
+log = logging.getLogger("nginx-webui")
+
 WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
+ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
 SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
 PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = SECRET_KEY or secrets.token_hex(32)
+# Backups are JSON with a base64 tarball; cap request bodies.
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
+
+if not WEBUI_PASSWORD:
+    if ALLOW_NO_AUTH:
+        log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach this API controls nginx.")
+    else:
+        log.error("WEBUI_PASSWORD is not set: the API will reject requests. "
+                  "Set WEBUI_PASSWORD, or ALLOW_NO_AUTH=true to run without a password.")
+
+# Older releases stored pasted private keys in the store JSON (readable, and
+# returned by GET /api/ssl). Strip them and tighten key file permissions.
+try:
+    mgr.harden_ssl_store()
+except Exception as e:  # never block startup on this
+    log.warning("Could not harden the SSL store: %s", e)
 
 metrics.set_ready(True)
 OPEN_PATHS = {"/healthz", "/readyz"}
@@ -29,17 +50,22 @@ _login_failures = {}
 _login_locked_until = {}
 MAX_ATTEMPTS = int(os.environ.get("MAX_LOGIN_ATTEMPTS", "5"))
 LOCK_TIME = int(os.environ.get("LOCK_TIME", "900"))
+SESSION_LIFETIME = 1800  # seconds; matches the cookie max-age
+_sessions = {}           # token -> expiry timestamp
 
 
 @app.before_request
 def protect_endpoints():
     metrics.record_request_started()
-    if not WEBUI_PASSWORD:
-        return None
     if request.path in OPEN_PATHS:
         return None
     if request.endpoint in ("api_login", "api_session"):
         return None
+    if not WEBUI_PASSWORD:
+        if ALLOW_NO_AUTH:
+            return None
+        return _err("Authentication is not configured: set WEBUI_PASSWORD "
+                    "(or ALLOW_NO_AUTH=true to run without one)", 503)
     if not is_authenticated():
         return _err("Unauthorized", 401)
     return None
@@ -64,9 +90,24 @@ def _login_locked(cid):
     return 0
 
 
+def _prune_sessions(now=None):
+    now = now or time.time()
+    for tok in [t for t, exp in _sessions.items() if exp <= now]:
+        _sessions.pop(tok, None)
+
+
 def _session_cookie_ok():
-    tok = request.cookies.get("session")
-    return bool(tok) and tok == app.config.get("SESSION_TOKEN")
+    """Each login gets its own random token that expires on the server too."""
+    tok = request.cookies.get("session", "")
+    if not tok:
+        return False
+    exp = _sessions.get(tok)
+    if not exp:
+        return False
+    if exp <= time.time():
+        _sessions.pop(tok, None)
+        return False
+    return True
 
 
 def session_auth():
@@ -75,27 +116,43 @@ def session_auth():
 
 
 def is_authenticated():
+    if not WEBUI_PASSWORD and ALLOW_NO_AUTH:
+        return True
     return session_auth()
 
 
 @app.route("/api/session", methods=["GET"])
 def api_session():
-    return _ok({"auth": is_authenticated()})
+    if not WEBUI_PASSWORD:
+        if ALLOW_NO_AUTH:
+            return _ok({"auth": True, "auth_required": False})
+        return _ok({"auth": False, "auth_required": True, "configured": False})
+    return _ok({"auth": is_authenticated(), "auth_required": True})
+
+
+def _password_ok(candidate):
+    if not WEBUI_PASSWORD or not isinstance(candidate, str):
+        return False
+    return hmac.compare_digest(candidate.encode(), WEBUI_PASSWORD.encode())
 
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
+    if not WEBUI_PASSWORD:
+        return _err("Authentication is not configured: set WEBUI_PASSWORD", 503)
     cid = _client()
     remaining = _login_locked(cid)
     if remaining > 0:
         return _err(f"Too many attempts, retry in {remaining}s", 429)
-    body = request.get_json(silent=True) or {}
-    if secrets.compare_digest(request.headers.get("X-Realm-Password", body.get("password", "")), WEBUI_PASSWORD):
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    if _password_ok(request.headers.get("X-Realm-Password", body.get("password", ""))):
         _login_failures.pop(cid, None)
-        token = app.config.get("SESSION_TOKEN") or secrets.token_hex(32)
-        app.config["SESSION_TOKEN"] = token
+        _prune_sessions()
+        token = secrets.token_hex(32)
+        _sessions[token] = time.time() + SESSION_LIFETIME
         resp = _ok({"auth": True, "remember": bool(body.get("remember"))})
-        resp.set_cookie("session", token, max_age=1800, samesite="Lax", httponly=True)
+        resp.set_cookie("session", token, max_age=SESSION_LIFETIME, samesite="Lax", httponly=True)
         return resp
     _login_failures[cid] = _login_failures.get(cid, 0) + 1
     if _login_failures[cid] >= MAX_ATTEMPTS:
@@ -107,6 +164,8 @@ def api_login():
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
+    # Revoke the token on the server, not just in the browser.
+    _sessions.pop(request.cookies.get("session", ""), None)
     resp = _ok({"auth": False})
     resp.delete_cookie("session")
     return resp
@@ -316,7 +375,7 @@ def api_ssl_one(name=""):
 
 @app.route("/api/logs", methods=["GET"])
 def api_logs():
-    lines = int(request.args.get("lines", "100"))
+    lines = request.args.get("lines", 100, type=int) or 100
     return _ok(mgr.get_logs(lines=lines, query=request.args.get("query", "")))
 
 
@@ -349,5 +408,5 @@ def _err(error, code=400):
 
 
 if __name__ == "__main__":
-    print(f"nginx-webui API on :{PORT} (WEBUI_PASSWORD{' set' if WEBUI_PASSWORD else ' NOT set — auth disabled'})")
+    print(f"nginx-webui API on :{PORT} (WEBUI_PASSWORD{' set' if WEBUI_PASSWORD else ' NOT set'})")
     app.run(host="0.0.0.0", port=PORT)

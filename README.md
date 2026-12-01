@@ -169,14 +169,21 @@ service on the host:
 sudo cp host_agent.py /usr/local/bin/nginx-webui-host-agent.py
 sudo chmod 755 /usr/local/bin/nginx-webui-host-agent.py
 sudo cp nginx-webui-host-agent.service /etc/systemd/system/
+# token + bind address (docker0, so containers reach it and the LAN doesn't)
+printf 'AGENT_TOKEN=%s
+AGENT_BIND=%s
+' "$(openssl rand -hex 32)"   "$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)" | sudo tee /etc/nginx-webui-agent.env
+sudo chmod 600 /etc/nginx-webui-agent.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now nginx-webui-host-agent
 ```
 
-It binds `0.0.0.0:9401` (so containers reach it via `host.docker.internal`);
-restrict with a firewall if the host is on a LAN. API (JSON): `GET /status`,
-`POST /check`, `POST /reload`, `POST /restart`. The installer (mode 1) does all
-of this for you, writes `.env`, then:
+Every request must send the token in `X-Agent-Token`; put the same value in
+`.env` as `NGINX_CTL_TOKEN`. The agent refuses to start on a non-loopback
+address without a token, and `restart` runs `nginx -t` first (a broken config
+is never restarted into). API (JSON): `GET /status`, `POST /check`,
+`POST /reload`, `POST /restart`. The installer (mode 1) does all of this for
+you (keeping an existing token on re-runs), writes `.env`, then:
 
 ```bash
 cp .env.example .env
@@ -232,13 +239,17 @@ environment variables or the systemd `EnvironmentFile`:
 | `NGINX_WEBUI_PORT` | `8400` | API listen port |
 | `NGINX_STATUS_URL` | *(empty)* | HTTP probe of a reachable nginx `stub_status` for status-only checks |
 | `NGINX_CTL_URL` | *(empty)* | Host control agent URL for status/check/reload/restart of the **host** nginx (containers) |
+| `NGINX_CTL_TOKEN` | *(empty)* | Shared token for the host agent (`AGENT_TOKEN` in `/etc/nginx-webui-agent.env`) |
+| `NGINX_WEBUI_BIND` | `0.0.0.0` | Address docker-compose publishes the API on: `172.17.0.1` (docker0) if the portal runs in Docker here, `127.0.0.1` if it runs on the host |
 | `NGINX_WEBUI_ENV_FILE` | `/etc/nginx-webui.env` | Where the `.env` shown in the UI lives |
 | `SSL_STORE_FILE` | `$NGINX_CONF_DIR/webui-ssl-store.json` | Saved certificate store |
 | `SSL_CERTS_DIR` | `$NGINX_CONF_DIR/ssl` | Where pasted PEM content is written |
 | `LOG_FILE` | *(auto)* | Log file to tail when journalctl isn't available (containers) |
 | `NGINX_TIMEOUT` | `10` | Command timeout (s) for nginx operations |
-| `WEBUI_PASSWORD` | *(empty = auth off)* | Single shared password required to use the UI |
-| `SECRET_KEY` | *(dev default)* | Secret used to sign the session cookie; set a random value |
+| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Single shared password required to use the UI |
+| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
+| `SECRET_KEY` | *(random)* | Secret for signing; set a random value |
+| `MAX_UPLOAD_MB` | `32` | Maximum request size (backups) |
 | `MAX_LOGIN_ATTEMPTS` / `LOCK_TIME` | `5` / `900` | Brute-force lockout config |
 
 **Status source priority:** `NGINX_CTL_URL` (host agent) → `NGINX_STATUS_URL`
@@ -247,8 +258,8 @@ environment variables or the systemd `EnvironmentFile`:
 > **Access protection:** set `WEBUI_PASSWORD` to require a password at login.
 > The *Remember me* checkbox persists the session for **30 minutes** then
 > auto-logs-out (otherwise the session ends when the browser closes). A **Log
-> out** button lives in the nav bar. If the variable is empty, authentication
-> is disabled entirely.
+> out** button lives in the nav bar. If the variable is empty, the API returns
+> 503 for everything until you set it (or set `ALLOW_NO_AUTH=true` on purpose).
 
 ---
 
@@ -265,11 +276,13 @@ after restarting the service or `docker compose up -d`.
 ## Security notes
 
 - Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
-- Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block) on the login form.
+- Each login gets its own random session token that expires on the server after 30 minutes and is revoked on log-out; **brute-force lockout** (5 failed logins → 15 min block).
+- No command runs through a shell. New site and certificate names are limited to letters, digits, `.`, `-` and `_`; form fields that become nginx directives (domain, upstream, cert/key paths, upload size, timeout) are validated so they can't add or break directives.
+- Pasted private keys are written only to `ssl/<name>/privkey.pem` with mode 600, are never stored in the certificate store JSON (mode 600 too), and are never returned by the API. Stores from older releases are cleaned up at startup.
 - Config file access is path-traversal safe and confined to `NGINX_CONF_DIR` (the `.env` being the single deliberate exception).
-- The host control agent is fire-and-forget: bind `0.0.0.0` only for Docker reachability, restrict with a firewall, and it exposes an intentionally tiny API.
+- The host control agent requires a shared token on every request, listens on the docker0 address by default, and exposes an intentionally tiny API. `restart` (agent or local) runs `nginx -t` first and refuses if it fails.
 - `nginx.conf` opens read-only and requires an explicit Edit click to change.
-- Restore writes go through the same validation gate nginx itself uses (`nginx -t`), with rollback on failure.
+- Restore writes go through the same validation gate nginx itself uses (`nginx -t`); on failure, overwritten files are put back and files the backup added are removed.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---

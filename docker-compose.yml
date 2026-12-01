@@ -5,14 +5,22 @@ services:
     container_name: nginx-webui
     restart: unless-stopped
     ports:
-      - "8400:8400"
+      # The webui portal is the intended client. Set NGINX_WEBUI_BIND to the
+      # docker0 address (e.g. 172.17.0.1) when the portal runs in Docker on
+      # this host, or 127.0.0.1 when it runs on the host, so the LAN can't
+      # reach this API directly.
+      - "${NGINX_WEBUI_BIND:-0.0.0.0}:8400:8400"
     environment:
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-password}
-      SECRET_KEY: ${SECRET_KEY:-change-me}
+      # No defaults on purpose: without WEBUI_PASSWORD the API refuses
+      # requests (unless ALLOW_NO_AUTH=true); never a known password.
+      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
+      ALLOW_NO_AUTH: ${ALLOW_NO_AUTH:-false}
+      SECRET_KEY: ${SECRET_KEY:-}
       NGINX_CONF_DIR: /etc/nginx
       LOG_FILE: ${LOG_FILE:-}
       NGINX_STATUS_URL: ${NGINX_STATUS_URL:-}
       NGINX_CTL_URL: ${NGINX_CTL_URL:-}
+      NGINX_CTL_TOKEN: ${NGINX_CTL_TOKEN:-}
       SERVICE_NAME: nginx-webui
     volumes:
       - /etc/nginx:/etc/nginx:rw

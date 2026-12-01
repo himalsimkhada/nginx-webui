@@ -1,13 +1,16 @@
 [Unit]
 Description=nginx host control agent for nginx-webui (Docker)
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-# Bind 0.0.0.0 so Docker containers reach it via host.docker.internal.
-# The agent only acts on the paths below; restrict with a firewall if exposed.
-ExecStart=/usr/local/bin/nginx-webui-host-agent.py --bind 0.0.0.0 --port 9401
+# AGENT_TOKEN (required) and AGENT_BIND come from this file, written by
+# install.sh with mode 600. AGENT_BIND is the docker0 address (e.g.
+# 172.17.0.1) so containers reach it via host.docker.internal while the LAN
+# can't; the token is required on every request either way.
+EnvironmentFile=/etc/nginx-webui-agent.env
+ExecStart=/usr/local/bin/nginx-webui-host-agent.py --bind ${AGENT_BIND} --port 9401
 Restart=on-failure
 RestartSec=3
 # Run as root. If unprivileged, instead install passwordless sudo rules, e.g.:

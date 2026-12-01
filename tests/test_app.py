@@ -16,7 +16,8 @@ PASSWORD = "pw-123"
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     a.WEBUI_PASSWORD = PASSWORD
-    a.app.config.pop("SESSION_TOKEN", None)
+    a.ALLOW_NO_AUTH = False
+    a._sessions.clear()
     a._login_failures.clear()
     a._login_locked_until.clear()
     a.app.config["TESTING"] = True
@@ -241,3 +242,48 @@ def test_ssl_route_content_mode(client, monkeypatch):
     assert client.get("/api/ssl").get_json()["data"][0]["mode"] == "content"
     assert client.delete("/api/ssl/pasted").status_code == 200
     assert client.post("/api/ssl", json={"name": "bad", "cert_content": "nope", "key_content": key}).status_code == 400
+
+# ── Hardening: sessions, no-password mode, odd input ───────────────────────
+
+def test_no_password_rejects_api_by_default(client):
+    a.WEBUI_PASSWORD = ""
+    assert client.get("/api/status").status_code == 503
+    assert client.get("/api/session").get_json()["data"]["configured"] is False
+    assert client.post("/api/login", json={"password": ""}).status_code == 503
+
+
+def test_no_password_with_explicit_opt_out(client, monkeypatch):
+    a.WEBUI_PASSWORD = ""
+    a.ALLOW_NO_AUTH = True
+    monkeypatch.setattr(mgr, "status", lambda: {"running": True})
+    assert client.get("/api/status").status_code == 200
+
+
+def test_logout_revokes_the_session_token(client):
+    _login(client)
+    token = client.get_cookie("session").value
+    client.post("/api/logout")
+    client.set_cookie("session", token)
+    assert client.get("/api/status").status_code == 401
+
+
+def test_each_login_gets_its_own_expiring_token(client):
+    _login(client)
+    t1 = client.get_cookie("session").value
+    _login(client)
+    t2 = client.get_cookie("session").value
+    assert t1 != t2
+    a._sessions[t2] = 0  # expired
+    assert client.get("/api/status").status_code == 401
+
+
+@pytest.mark.parametrize("password", ["pässwörd", 12345, None, ["x"]])
+def test_odd_passwords_are_rejected_not_500(client, password):
+    assert client.post("/api/login", json={"password": password}).status_code == 401
+
+
+def test_logs_with_bad_lines_param(client, monkeypatch):
+    _login(client)
+    monkeypatch.setattr(mgr, "get_logs", lambda lines=100, query="": f"{lines}")
+    r = client.get("/api/logs?lines=abc")
+    assert r.status_code == 200 and r.get_json()["data"] == "100"

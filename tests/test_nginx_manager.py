@@ -49,6 +49,7 @@ def conf(tmp_path, monkeypatch):
 
 def fake_run(status_canned=None):
     def _run(cmd, timeout=10):
+        cmd = " ".join(cmd)
         if "nginx -v" in cmd:
             return "", "nginx version: nginx/1.24.0 (Ubuntu)", 0
         if "nginx -T" in cmd:
@@ -73,6 +74,7 @@ def test_status(conf, monkeypatch):
 
 def test_status_not_running(conf, monkeypatch):
     def _run(cmd, timeout=10):
+        cmd = " ".join(cmd)
         if "kill -0" in cmd:
             return "", "", 1
         if "nginx -v" in cmd:
@@ -339,7 +341,7 @@ def test_ssl_content_mode_writes_files(ssl_store):
     assert Path(r["key"]).read_text().strip() == KEY_PEM.strip()
     e = mgr.get_ssl("pasted")
     assert e["cert_content"] == CERT_PEM.strip()
-    assert e["key_content"] == KEY_PEM.strip()
+    assert "key_content" not in e
 
 
 def test_ssl_content_validation(ssl_store):
@@ -576,3 +578,140 @@ def test_restore_traversal_ignored(conf):
         outside.unlink()
     mgr.restore_backup(buf.getvalue(), apply_check=False)
     assert not outside.exists()
+
+# ── Hardening: no shell, names, form fields, restart, keys, restore ────────
+
+POSIX = os.name != "nt"
+
+
+def test_run_refuses_shell_strings():
+    with pytest.raises(TypeError):
+        mgr._run("nginx -t; id")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"domain": "a.com; root /", "upstream": "http://127.0.0.1:3000"},
+    {"domain": "a.com", "upstream": "http://127.0.0.1:3000; }\nserver {"},
+    {"domain": "a.com", "upstream": "http://x y"},
+    {"domain": "a.com", "upstream": "ftp://x"},
+    {"domain": "a.com", "upstream": "http://x", "client_max_body_size": "10m; autoindex on"},
+    {"domain": "a.com", "upstream": "http://x", "proxy_read_timeout": "60s;"},
+    {"domain": "a.com", "upstream": "http://x", "port": 70000},
+    {"domain": "a.com", "upstream": "http://x", "tls": True, "cert": "/c.pem; include /x", "key": "/k.pem"},
+    {"domain": "a.com", "upstream": "http://x", "tls": True, "cert": "relative.pem", "key": "/k.pem"},
+])
+def test_make_server_block_rejects_injection(kwargs):
+    with pytest.raises(RuntimeError):
+        mgr.make_server_block(**kwargs)
+
+
+@pytest.mark.parametrize("domain,upstream", [
+    ("app.example.com", "http://127.0.0.1:3000"),
+    ("*.example.com", "https://backend:8443/api/"),
+    ("_", "http://unix:/run/app.sock:"),
+    ("Example.COM", "http://[::1]:8080"),
+])
+def test_make_server_block_accepts_normal_values(domain, upstream):
+    body = mgr.make_server_block(domain, upstream, client_max_body_size="10m", proxy_read_timeout="60s")
+    assert f"server_name {domain.lower()};" in body
+    assert f"proxy_pass {upstream};" in body
+
+
+def test_new_names_are_restricted_but_existing_files_still_work(conf):
+    for bad in ("x');alert(1);('", "a b", "-flag", ".hidden", "x;id"):
+        with pytest.raises(RuntimeError, match="Invalid site name"):
+            mgr.create_site(bad, "a.test", "http://127.0.0.1:1")
+    odd = conf / "sites-available" / "legacy site"
+    odd.write_text(SITE)
+    assert mgr.read_site("legacy site")["name"] == "legacy site"
+
+
+def test_restart_refused_when_config_test_fails(conf, monkeypatch):
+    calls = []
+
+    def _run(cmd, timeout=10):
+        calls.append(cmd)
+        if "-t" in cmd:
+            return "", "nginx: [emerg] unexpected '}'", 1
+        return "", "", 0
+    monkeypatch.setattr(mgr, "NGINX_CTL_URL", "")
+    monkeypatch.setattr(mgr, "_run", _run)
+    with pytest.raises(RuntimeError, match="not restarting"):
+        mgr.restart()
+    assert not any("systemctl" in c for c in calls)
+
+
+def test_restart_via_agent_refused_when_check_fails(conf, monkeypatch):
+    seen = []
+
+    def urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        return FakeCTLResp({"ok": False, "error": "syntax error"})
+    monkeypatch.setattr(mgr, "NGINX_CTL_URL", "http://127.0.0.1:9401")
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(RuntimeError, match="not restarting"):
+        mgr.restart()
+    assert not any(u.endswith("/restart") for u in seen)
+
+
+def test_agent_requests_carry_token(conf, monkeypatch):
+    headers = {}
+
+    def urlopen(req, timeout=None):
+        headers.update(req.header_items())
+        return FakeCTLResp({"ok": True})
+    monkeypatch.setattr(mgr, "NGINX_CTL_URL", "http://127.0.0.1:9401")
+    monkeypatch.setattr(mgr, "NGINX_CTL_TOKEN", "s3cret")
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    mgr.reload()
+    assert headers.get("X-agent-token") == "s3cret"
+
+
+def test_private_key_is_owner_only_and_never_stored_or_returned(ssl_store):
+    r = mgr.add_ssl("pasted", cert_content=CERT_PEM, key_content=KEY_PEM)
+    assert "key_content" not in r
+    assert "key_content" not in json.loads(Path(ssl_store).read_text())["pasted"]
+    assert all("key_content" not in c for c in mgr.ssl_certs())
+    assert Path(r["key"]).read_text().strip() == KEY_PEM.strip()
+    if POSIX:
+        assert (os.stat(r["key"]).st_mode & 0o777) == 0o600
+        assert (os.stat(ssl_store).st_mode & 0o777) == 0o600
+
+
+def test_update_pasted_cert_keeps_key_when_key_left_empty(ssl_store):
+    r = mgr.add_ssl("pasted", cert_content=CERT_PEM, key_content=KEY_PEM)
+    cert2 = CERT_PEM.replace("MIIB", "MIIC")
+    mgr.update_ssl("pasted", cert_content=cert2, key_content="")
+    assert Path(r["cert"]).read_text().strip() == cert2.strip()
+    assert Path(r["key"]).read_text().strip() == KEY_PEM.strip()
+
+
+def test_harden_ssl_store_strips_legacy_keys(ssl_store):
+    keyfile = Path(ssl_store).parent / "legacy.key"
+    keyfile.write_text(KEY_PEM)
+    Path(ssl_store).write_text(json.dumps({"old": {
+        "cert": "/c.pem", "key": str(keyfile), "mode": "content",
+        "cert_content": CERT_PEM, "key_content": KEY_PEM}}))
+    assert mgr.harden_ssl_store() is True
+    assert "key_content" not in json.loads(Path(ssl_store).read_text())["old"]
+    if POSIX:
+        assert (os.stat(keyfile).st_mode & 0o777) == 0o600
+    assert mgr.harden_ssl_store() is False  # already clean
+
+
+def test_restore_rollback_removes_files_the_backup_added(conf, monkeypatch):
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in {"nginx-config/nginx.conf": b"BROKEN {",
+                           "nginx-config/conf.d/new.conf": b"evil on;"}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    before = (conf / "nginx.conf").read_text()
+    monkeypatch.setattr(mgr, "check_config", lambda: {"valid": False, "error": "emerg", "output": ""})
+    with pytest.raises(RuntimeError, match="files added by the backup removed"):
+        mgr.restore_backup(buf.getvalue(), apply_check=True)
+    assert (conf / "nginx.conf").read_text() == before
+    assert not (conf / "conf.d" / "new.conf").exists()
