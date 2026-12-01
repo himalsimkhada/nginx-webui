@@ -3,9 +3,9 @@
 # nginx-webui — interactive installer.
 #
 # Offers two deployment modes:
-#   1. Docker + host control agent : web-UI container managing nginx installed
+#   1. Docker + host control agent : API container managing nginx installed
 #      on this machine (status/check/reload/restart via the host agent)
-#   2. Manual (all on host)        : nginx and the web UI installed directly
+#   2. Manual (all on host)        : nginx and the API installed directly
 #      on this machine (systemd + venv)
 #
 # Usage:  sudo ./install.sh   (or: ./install.sh --check | --help)
@@ -143,7 +143,7 @@ ask_password() {
   if [ -z "${WEBUI_PASSWORD:-}" ]; then
     WEBUI_PASSWORD=""
     while [ -z "$WEBUI_PASSWORD" ]; do
-      read_input_silent WEBUI_PASSWORD "    Web UI password (used to log in): "
+      read_input_silent WEBUI_PASSWORD "    Password (same as your webui dashboard): "
       if [ -z "$WEBUI_PASSWORD" ]; then
         warn "Password cannot be empty. Leaving it blank is not supported."
       else
@@ -240,6 +240,88 @@ ensure_host_nginx() {
     die "Expected nginx config at $ngconf but it is missing."
   fi
   ok "nginx present ($ngconf)"
+  ensure_sites_layout "$ngconf"
+  if ! sudo test -f /run/nginx.pid; then
+    info "Starting nginx"
+    sudo systemctl enable --now nginx >/dev/null 2>&1 || warn "Could not start nginx; check: sudo systemctl status nginx"
+  fi
+}
+
+ensure_sites_layout() {
+  # nginx-webui keeps sites in sites-available/ and enables them by linking
+  # into sites-enabled/ (the Debian layout). RHEL-family nginx only loads
+  # conf.d/*.conf, so create the folders and include sites-enabled/.
+  local ngconf="$1" d
+  d="$(dirname "$ngconf")"
+  sudo mkdir -p "$d/sites-available" "$d/sites-enabled"
+  if sudo grep -Eq '^[^#]*include[[:space:]]+[^;]*sites-enabled' "$ngconf"; then
+    ok "nginx.conf includes sites-enabled/"
+    return
+  fi
+  warn "nginx.conf does not load $d/sites-enabled/, so sites created in the UI would be ignored."
+  read_input ans "    Add 'include $d/sites-enabled/*;' to nginx.conf (a backup is kept)? [Y/n] "
+  if [ "${ans:-y}" = "n" ] || [ "${ans:-y}" = "N" ]; then
+    warn "Skipped. Add the include inside the http { } block yourself."
+    return
+  fi
+  local bak="$ngconf.bak.$(date +%Y%m%d%H%M%S)"
+  sudo cp -p "$ngconf" "$bak"
+  # Put it right after the conf.d include (inside http {}); if there is none,
+  # right after the line that opens the http block.
+  if sudo grep -Eq '^[^#]*include[[:space:]]+[^;]*conf\.d/\*\.conf;' "$ngconf"; then
+    sudo awk -v inc="    include $d/sites-enabled/*;" '
+      { print }
+      !done && /^[^#]*include[[:space:]]+[^;]*conf\.d\/\*\.conf;/ { print inc; done=1 }
+    ' "$bak" | sudo tee "$ngconf" >/dev/null
+  elif sudo grep -Eq '^[[:space:]]*http[[:space:]]*\{' "$ngconf"; then
+    sudo awk -v inc="    include $d/sites-enabled/*;" '
+      { print }
+      !done && /^[[:space:]]*http[[:space:]]*\{/ { print inc; done=1 }
+    ' "$bak" | sudo tee "$ngconf" >/dev/null
+  else
+    warn "Could not find the http { } block in $ngconf; add the include yourself."
+    return
+  fi
+  if sudo nginx -t >/dev/null 2>&1; then
+    ok "Added the sites-enabled include (backup: $bak)"
+    sudo systemctl reload nginx >/dev/null 2>&1 || true
+  else
+    sudo cp -p "$bak" "$ngconf"
+    warn "nginx -t failed after adding the include, so nginx.conf was put back. Add it yourself."
+  fi
+}
+
+open_agent_firewall() {
+  # firewalld (Rocky/RHEL/Fedora) can drop container -> host traffic to the
+  # agent port. Docker puts its bridges in the "docker" zone.
+  has_cmd firewall-cmd || return 0
+  sudo firewall-cmd --state >/dev/null 2>&1 || return 0
+  if sudo firewall-cmd --get-zones 2>/dev/null | grep -qw docker; then
+    if ! sudo firewall-cmd --zone=docker --query-port=9401/tcp >/dev/null 2>&1; then
+      sudo firewall-cmd --permanent --zone=docker --add-port=9401/tcp >/dev/null &&
+        sudo firewall-cmd --reload >/dev/null &&
+        ok "firewalld: opened 9401/tcp to containers (docker zone)"
+    fi
+  else
+    warn "firewalld is active but has no 'docker' zone; if the container can't reach the agent, run:"
+    warn "  sudo firewall-cmd --permanent --zone=trusted --add-interface=docker0 && sudo firewall-cmd --reload"
+  fi
+}
+
+check_container_reaches_agent() {
+  # Any HTTP answer (even 401) proves the network path is open.
+  local i
+  for i in 1 2 3 4 5; do
+    if docker exec nginx-webui python -c "import urllib.request,urllib.error
+try: urllib.request.urlopen('http://host.docker.internal:9401/status', timeout=3)
+except urllib.error.HTTPError: pass" >/dev/null 2>&1; then
+      ok "Container reaches the host agent"
+      return
+    fi
+    sleep 2
+  done
+  warn "The container can't reach the host agent on host.docker.internal:9401."
+  warn "Check the firewall (firewalld/ufw) and: sudo systemctl status nginx-webui-host-agent"
 }
 
 AGENT_ENV=/etc/nginx-webui-agent.env
@@ -267,6 +349,7 @@ ensure_host_agent() {
   sudo systemctl daemon-reload
   sudo systemctl enable nginx-webui-host-agent >/dev/null 2>&1
   sudo systemctl restart nginx-webui-host-agent >/dev/null 2>&1
+  open_agent_firewall
   sleep 1
   if curl -fsS -H "X-Agent-Token: $AGENT_TOKEN" "http://$( [ "$AGENT_BIND" = 0.0.0.0 ] && echo 127.0.0.1 || echo "$AGENT_BIND"):9401/status" >/dev/null 2>&1; then
     ok "Host control agent active on $AGENT_BIND:9401 (token required)"
@@ -278,7 +361,7 @@ ensure_host_agent() {
 ensure_docker() {
   if ! has_cmd docker || ! docker compose version >/dev/null 2>&1; then
     warn "Docker with the compose plugin is required but not installed."
-    read_input ans "    Install Docker now? [y/N] " ans
+    read_input ans "    Install Docker now? [y/N] "
     if [ "${ans:-n}" != "y" ] && [ "${ans:-n}" != "Y" ]; then
       die "Docker is required for this mode. Re-run after installing Docker."
     fi
@@ -325,7 +408,7 @@ ensure_python_tools() {
 # ── Mode 1: Docker + host control agent ──────────────────────────────────
 
 mode_docker() {
-  info "Mode 1: Docker + host control agent (web UI container, host nginx)"
+  info "Mode 1: Docker + host control agent (API container, host nginx)"
   ensure_docker
   ensure_host_nginx
   ensure_host_agent
@@ -344,9 +427,10 @@ NGINX_CTL_URL=http://host.docker.internal:9401
 NGINX_CTL_TOKEN=$AGENT_TOKEN
 EOF
 
-  info "Starting the web UI container (pulls the image on first run)"
+  info "Starting the API container (pulls the image on first run)"
   docker compose up -d
-  ok "Deployed. Open http://localhost:8400"
+  check_container_reaches_agent
+  ok "Deployed: API on http://localhost:8400 (no web pages; open it through the webui dashboard)"
   ok "The dashboard manages the HOST nginx (/etc/nginx mounted, agent on :9401)."
 
   offer_webui_portal
@@ -355,7 +439,7 @@ EOF
 # ── Mode 2: Manual (all on host) ─────────────────────────────────────────
 
 mode_manual() {
-  info "Mode 2: Manual install (nginx + web UI on this machine)"
+  info "Mode 2: Manual install (nginx + API on this machine)"
   ensure_host_nginx
   ensure_python_tools
 
@@ -397,7 +481,7 @@ EOF
   sudo systemctl daemon-reload
   sudo systemctl enable nginx-webui
   sudo systemctl restart nginx-webui
-  ok "Deployed. Open http://localhost:8400"
+  ok "Deployed: API on http://localhost:8400 (no web pages; open it through the webui dashboard)"
   ok "Manage with: sudo systemctl status nginx-webui"
 
   offer_webui_portal
@@ -407,10 +491,10 @@ EOF
 
 show_menu() {
   echo ""
-  echo "Select how you want to run the nginx Web UI:"
+  echo "Select how you want to run the nginx-webui API:"
   echo ""
-  echo "  1) Docker + host agent   - web UI container managing nginx on THIS machine (recommended)"
-  echo "  2) Manual                - nginx and the web UI both installed directly on THIS machine"
+  echo "  1) Docker + host agent   - API container managing nginx on THIS machine (recommended)"
+  echo "  2) Manual                - nginx and the API both installed directly on THIS machine"
   echo ""
   while :; do
     read_input choice "Enter your choice [1-2]: "
@@ -433,10 +517,26 @@ do_check() {
   else
     echo "nginx         : NOT installed"
   fi
-  if curl -fsS http://127.0.0.1:9401/status >/dev/null 2>&1; then
-    echo "host agent    : active on 127.0.0.1:9401"
+  local tok="" bind=""
+  if sudo test -f "$AGENT_ENV" 2>/dev/null; then
+    tok="$(sudo sed -n 's/^AGENT_TOKEN=//p' "$AGENT_ENV" | tail -n1)"
+    bind="$(sudo sed -n 's/^AGENT_BIND=//p' "$AGENT_ENV" | tail -n1)"
+  fi
+  { [ -z "$bind" ] || [ "$bind" = 0.0.0.0 ]; } && bind=127.0.0.1
+  if curl -fsS -H "X-Agent-Token: $tok" "http://$bind:9401/status" >/dev/null 2>&1; then
+    echo "host agent    : active on $bind:9401"
+  elif has_cmd systemctl && systemctl is-active --quiet nginx-webui-host-agent 2>/dev/null; then
+    echo "host agent    : service running but not answering on $bind:9401 (token/bind mismatch?)"
   else
     echo "host agent    : not running"
+  fi
+  if has_cmd getenforce; then
+    echo "SELinux       : $(getenforce 2>/dev/null)"
+  fi
+  if grep -q 'sites-enabled' /etc/nginx/nginx.conf 2>/dev/null; then
+    echo "sites-enabled : included by nginx.conf"
+  else
+    echo "sites-enabled : NOT included by nginx.conf (sites made in the UI won't load)"
   fi
   if has_cmd docker && docker compose version >/dev/null 2>&1; then
     echo "Docker+compose: available"

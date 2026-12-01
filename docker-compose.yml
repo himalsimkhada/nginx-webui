@@ -25,11 +25,18 @@ services:
     volumes:
       - /etc/nginx:/etc/nginx:rw
       - /var/log/nginx:/var/log/nginx:rw
-      - /var/run/nginx.pid:/var/run/nginx.pid:rw
+      # No /run/nginx.pid mount: status comes from the host agent, and
+      # mounting a missing pid file makes Docker create a directory there,
+      # which then stops nginx from starting.
       # expose the env file to the UI as ".env" in the Config Files editor
       - ./.env:/etc/nginx-webui.env:rw
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # On SELinux hosts (Rocky/RHEL/Fedora) this lets the container use the
+    # host's /etc/nginx without relabelling it (":z" would relabel it and can
+    # lock the host nginx out of its own config). No effect elsewhere.
+    security_opt:
+      - label=disable
     read_only: false
 
   # The container edits the host's /etc/nginx (mounted above) but cannot
