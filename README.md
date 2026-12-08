@@ -16,7 +16,7 @@
 
 ### The API backend that powers your nginx management dashboard
 
-**A lightweight API service (one dependency: Flask)** for nginx reverse-proxy management — sites, TLS, redirects, config editing, `nginx -t`, reload/restart, logs and backup, exactly like you do from the shell. Zero rebuilding, no database, ~40 MB RAM.
+**A lightweight API service (Flask + the waitress server, nothing else)** for nginx reverse-proxy management — sites, TLS, redirects, config editing, `nginx -t`, reload/restart, logs and backup, exactly like you do from the shell. Zero rebuilding, no database, ~40 MB RAM.
 
 <!-- badges (static, no network lookups) -->
 ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
@@ -113,7 +113,7 @@ The features below are what the API provides; you use them through the
 | **Backup & restore** | One-click config tarball; restore validates with `nginx -t` and rolls back on failure. |
 | **Log viewer** | Tail nginx error/access logs with line-count control and text filtering. |
 | **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
-| **Feather-light** | Flask only. No build step, no Node.js, no database — ~40 MB RAM. |
+| **Feather-light** | Flask, served by waitress. No build step, no Node.js, no database — ~40 MB RAM. |
 
 ---
 
@@ -285,6 +285,8 @@ environment variables or the systemd `EnvironmentFile`:
 |----------|---------|---------|
 | `NGINX_CONF_DIR` | `/etc/nginx` | nginx config directory (files, sites, SSL store) |
 | `NGINX_WEBUI_PORT` | `8400` | API listen port |
+| `LISTEN_HOST` | `0.0.0.0` | Address the server listens on (`127.0.0.1` = this machine only) |
+| `THREADS` | `8` | Worker threads of the waitress server (one process; requests run in parallel) |
 | `NGINX_STATUS_URL` | *(empty)* | HTTP probe of a reachable nginx `stub_status` for status-only checks |
 | `NGINX_CTL_URL` | *(empty)* | Host control agent URL for status/check/reload/restart of the **host** nginx (containers) |
 | `NGINX_CTL_TOKEN` | *(empty)* | Shared token for the host agent (`AGENT_TOKEN` in `/etc/nginx-webui-agent.env`) |
@@ -334,6 +336,7 @@ after restarting the service or `docker compose up -d`.
 - The host control agent requires a shared token on every request, listens on the docker0 address by default, and exposes an intentionally tiny API. `restart` (agent or local) runs `nginx -t` first and refuses if it fails.
 - In the webui dashboard, `nginx.conf` opens read-only and needs an explicit Edit click to change.
 - Restore writes go through the same validation gate nginx itself uses (`nginx -t`); on failure, overwritten files are put back and files the backup added are removed.
+- Served by **waitress** (a production WSGI server), not Flask's development server. Changes run one at a time (a second save waits for the first, up to 60 s) so two edits can't overwrite each other; reads run in parallel.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---

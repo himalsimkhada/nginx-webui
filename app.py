@@ -10,8 +10,9 @@ import hmac
 import json
 import logging
 import os
+import threading
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, g, jsonify, request
 
 import metrics
 import nginx_manager as mgr
@@ -29,6 +30,12 @@ PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
 app = Flask(__name__)
 # Backups are JSON with a base64 tarball; cap request bodies.
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    mb = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+    return jsonify({"ok": False, "error": f"Upload too large (limit {mb} MB, set MAX_UPLOAD_MB)"}), 413
 
 
 def _token_problem():
@@ -88,6 +95,29 @@ def protect_endpoints():
 def tally(resp):
     metrics.record_request_finished(resp.status_code)
     return resp
+
+
+# One change at a time: two saves editing the same file at once could lose
+# one of them. Reads still run in parallel. Registered after the auth check,
+# so unauthenticated requests never wait for (or hold) the lock.
+_WRITE_LOCK = threading.Lock()
+WRITE_LOCK_TIMEOUT = 60  # seconds a change waits for the one before it
+
+
+@app.before_request
+def serialize_writes():
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    if not _WRITE_LOCK.acquire(timeout=WRITE_LOCK_TIMEOUT):
+        return _err("Another change is still running; try again shortly", 503)
+    g.holds_write_lock = True
+    return None
+
+
+@app.teardown_request
+def release_write_lock(_exc):
+    if g.pop("holds_write_lock", False):
+        _WRITE_LOCK.release()
 
 
 # ── Probes ──────────────────────────────────────────────────────────────────
@@ -332,6 +362,40 @@ def _err(error, code=400):
     return resp
 
 
+# ── Production server ───────────────────────────────────────────────────────
+# waitress: one process, several threads. One process on purpose: the write
+# lock and the request metrics live in memory, and separate worker
+# processes would each keep their own copy.
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        log.warning("Ignoring invalid %s=%r; using %s", name, os.environ.get(name), default)
+        return default
+
+
+def _server_options():
+    """waitress settings, from the environment."""
+    return {
+        "host": os.environ.get("LISTEN_HOST", "0.0.0.0"),
+        "port": PORT,
+        "threads": max(1, _env_int("THREADS", 8)),
+        # Refuse oversized bodies before buffering them all. The slack leaves
+        # the exact limit to Flask, which answers with a JSON error.
+        "max_request_body_size": app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024,
+        "ident": "",  # no "Server:" header
+    }
+
+
+def main():
+    from waitress import serve
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    opts = _server_options()
+    log.info("nginx-webui API listening on %s:%s (%s threads)", opts["host"], opts["port"], opts["threads"])
+    serve(app, **opts)
+
+
 if __name__ == "__main__":
-    print(f"nginx-webui API on :{PORT} (API_TOKEN{' set' if API_TOKEN else ' NOT set'})")
-    app.run(host="0.0.0.0", port=PORT)
+    main()
