@@ -73,6 +73,10 @@ def test_status(conf, monkeypatch):
 
 
 def test_status_not_running(conf, monkeypatch):
+    # A PID above Linux's maximum (4194304): no real process can have it, so
+    # the /proc check can't find one on the machine running the tests.
+    Path(mgr.NGINX_PIDFILE).write_text("4194999\n")
+
     def _run(cmd, timeout=10):
         cmd = " ".join(cmd)
         if "kill -0" in cmd:
