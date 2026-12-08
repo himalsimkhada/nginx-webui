@@ -28,6 +28,8 @@ enc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 print("::error title=%s::%s" % (enc(t).replace(":", "%3A").replace(",", "%2C"), enc(m)))' "$1" "$2"
 }
 fail() { printf '  FAIL %s\n' "$*" >&2; annotate "integration test failed" "$*"; exit 1; }
+# A command that fails outside fail() (set -e) is reported with its line.
+trap 'annotate "integration test failed" "line $LINENO: $BASH_COMMAND"' ERR
 
 cleanup() {
   local rc=$?
