@@ -48,7 +48,7 @@ def _run(cmd, timeout=TIMEOUT):
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return r.stdout.strip(), r.stderr.strip(), r.returncode
     except subprocess.TimeoutExpired:
-        raise RuntimeError("Command timed out")
+        raise RuntimeError("Command timed out") from None
     except FileNotFoundError:
         return "", f"command not found: {cmd[0]}", 127
 
@@ -130,7 +130,7 @@ def _host_probe(action, method="POST", timeout=20):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace") or "{}")
     except OSError as e:
-        raise RuntimeError(f"nginx control agent unreachable at {NGINX_CTL_URL}: {e}")
+        raise RuntimeError(f"nginx control agent unreachable at {NGINX_CTL_URL}: {e}") from e
 
 
 def status():
@@ -564,7 +564,7 @@ def _port(value, what):
     try:
         p = int(value)
     except (TypeError, ValueError):
-        raise RuntimeError(f"Invalid {what}: must be a number")
+        raise RuntimeError(f"Invalid {what}: must be a number") from None
     if not 1 <= p <= 65535:
         raise RuntimeError(f"Invalid {what}: must be 1-65535")
     return p
@@ -609,7 +609,7 @@ def make_server_block(domain, upstream, port=80, http_port=80, websocket=False, 
             body=inline, timeout=timeout, upgrade=upgrade,
         )
     except (ValueError, KeyError) as e:
-        raise RuntimeError(f"Invalid server-block parameters: {e}")
+        raise RuntimeError(f"Invalid server-block parameters: {e}") from e
     if tls and redirect_http:
         body = _REDIRECT_TEMPLATE.format(domain=domain, port=http_port) + "\n" + body
     return body
@@ -835,7 +835,7 @@ def get_logs(lines=100, query=""):
             ("error.log", ["tail", "-n", n, "--", "/var/log/nginx/error.log"]),
             ("access.log", ["tail", "-n", n, "--", "/var/log/nginx/access.log"]),
         ]
-    for name, cmd in candidates:
+    for _name, cmd in candidates:
         o, _, _ = _run(cmd)
         if o:
             out = o
@@ -874,7 +874,7 @@ def restore_backup(data, apply_check=True):
     try:
         tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
     except tarfile.TarError as e:
-        raise RuntimeError(f"Invalid backup archive: {e}")
+        raise RuntimeError(f"Invalid backup archive: {e}") from e
 
     def _rollback():
         failed = []
@@ -921,7 +921,7 @@ def restore_backup(data, apply_check=True):
         failed = _rollback()
         raise RuntimeError(f"Restore failed while writing files ({e}); "
                            + ("rollback incomplete for: " + ", ".join(failed) if failed
-                              else "previous config restored."))
+                              else "previous config restored.")) from e
 
     if apply_check:
         check = check_config()

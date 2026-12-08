@@ -31,9 +31,9 @@ else
 fi
 
 info()  { printf '%s\n' "${C_BOLD}==>${C_RESET} $*"; }
-ok()    { printf '%s%s%s\n' "${C_GREEN}    $*${C_RESET}"; }
-warn()  { printf '%s%s%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
-die()   { printf '%s%s%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
+ok()    { printf '%s\n' "${C_GREEN}    $*${C_RESET}"; }
+warn()  { printf '%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
+die()   { printf '%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
 
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
@@ -57,6 +57,7 @@ read_input() {
     return 0
   fi
   if have_tty; then
+    # shellcheck disable=SC2229  # reads into the variable named by $var
     read -r -p "$prompt" "$var" < /dev/tty
   else
     die "No terminal available and \$$var was not set (${prompt%:}). Re-run from a terminal or set the env var."
@@ -269,7 +270,8 @@ ensure_sites_layout() {
     warn "Skipped. Add the include inside the http { } block yourself."
     return
   fi
-  local bak="$ngconf.bak.$(date +%Y%m%d%H%M%S)"
+  local bak
+  bak="$ngconf.bak.$(date +%Y%m%d%H%M%S)"
   sudo cp -p "$ngconf" "$bak"
   # Put it right after the conf.d include (inside http {}); if there is none,
   # right after the line that opens the http block.
@@ -315,8 +317,7 @@ open_agent_firewall() {
 
 check_container_reaches_agent() {
   # Any HTTP answer (even 401) proves the network path is open.
-  local i
-  for i in 1 2 3 4 5; do
+  for _ in 1 2 3 4 5; do
     if docker exec nginx-webui python -c "import urllib.request,urllib.error
 try: urllib.request.urlopen('http://host.docker.internal:9401/status', timeout=3)
 except urllib.error.HTTPError: pass" >/dev/null 2>&1; then
@@ -502,6 +503,7 @@ show_menu() {
   echo "  1) Docker + host agent   - API container managing nginx on THIS machine (recommended)"
   echo "  2) Manual                - nginx and the API both installed directly on THIS machine"
   echo ""
+  choice=""
   while :; do
     read_input choice "Enter your choice [1-2]: "
     case "$choice" in

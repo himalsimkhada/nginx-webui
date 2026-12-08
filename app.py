@@ -26,7 +26,7 @@ API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
 MIN_TOKEN_LENGTH = 32
 PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
-VERSION = "2.0.0"
+VERSION = "2.0.0"  # the release workflow checks the git tag against this
 
 app = Flask(__name__)
 # Backups are JSON with a base64 tarball; cap request bodies.

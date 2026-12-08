@@ -58,7 +58,9 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/nginx-webui/main/inst
 > **Upgrading from 1.x:** the shared `WEBUI_PASSWORD` login is gone. This API
 > now accepts only its own token (`API_TOKEN`). Re-run `./install.sh`: it
 > generates the token and prints it. Then paste the token into this service on
-> the webui portal's *Services* page (webui 2.0 or later).
+> the webui portal's *Services* page (webui 2.0 or later). The image moved to
+> `ghcr.io/himalsimkhada/nginx-webui` (tag `:2`); the new `docker-compose.yml`
+> already uses it.
 
 ---
 
@@ -385,17 +387,37 @@ version, API version and capabilities.
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements-dev.txt   # app dependencies + pytest + ruff
 
 pytest                      # full suite, no nginx required (binary faked)
+ruff check .                # lint (CI fails on findings)
+shellcheck -S warning install.sh tests/integration/*.sh
+tests/integration/run.sh  # build the image, run it with real nginx, drive the API (needs Docker)
 ```
 
 The suite covers status + status-source priority, config editing (`nginx.conf`,
 sites, `.env`), reverse-proxy site create/edit with separate HTTP/HTTPS ports,
 SSL store with both file-path and pasted-PEM modes, backup/restore, the control
-agent path, token auth, and the API. CI runs on GitHub Actions for every
-push and PR.
+agent path, token auth, and the API.
 
+**CI** (GitHub Actions, every push and PR) runs ruff and shellcheck, the test
+suite on Python 3.10, 3.12 and 3.13, and the integration test.
+
+**Dependencies** are pinned in `requirements.txt`, generated from
+`requirements.in` (`uv pip compile --python-version 3.10 requirements.in -o requirements.txt`).
+Dependabot opens weekly update PRs for Python packages, GitHub Actions and the
+Docker base image.
+
+### Releasing
+
+1. Set `VERSION` in `app.py` (e.g. `2.1.0`) and commit.
+2. Tag and push: `git tag -a v2.1.0 -m v2.1.0 && git push origin v2.1.0`.
+
+The *Release* workflow checks that the tag matches `VERSION`, runs CI, builds
+the image for `linux/amd64` and `linux/arm64`, pushes it to
+`ghcr.io/himalsimkhada/nginx-webui` as `2.1.0`, `2.1`, `2` and `latest`, and
+creates the GitHub release with generated notes. A tag like `v2.1.0-rc.1`
+publishes only that tag and marks the release as a pre-release.
 ---
 
 ## Project structure

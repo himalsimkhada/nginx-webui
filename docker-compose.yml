@@ -1,6 +1,8 @@
 services:
   nginx-webui:
-    image: ghcr.io/himalsimkhada/webui/nginx-webui:latest
+    # Image tag :2 follows 2.x releases (fixes, never a breaking 3.0). Pin a
+    # release with e.g. NGINX_WEBUI_IMAGE=ghcr.io/himalsimkhada/nginx-webui:2.0.0 in .env.
+    image: ${NGINX_WEBUI_IMAGE:-ghcr.io/himalsimkhada/nginx-webui:2}
     # build: .   # optional: build the image from this repo instead of pulling
     container_name: nginx-webui
     restart: unless-stopped

@@ -2,18 +2,14 @@ name: CI
 
 on:
   push:
+    branches: ["**"]   # every branch; tags are handled by release.yml
   pull_request:
+  workflow_call:       # release.yml runs this before publishing
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt -r requirements-dev.txt
-      - run: python -m pytest -q
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +17,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install flake8
-      - run: flake8 app.py metrics.py nginx_manager.py tests
-        continue-on-error: true
+      - run: pip install -r requirements-dev.txt
+      - name: ruff
+        run: ruff check .
+      - name: shellcheck
+        run: shellcheck -S warning install.sh tests/integration/*.sh
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and test it end to end
+        run: tests/integration/run.sh

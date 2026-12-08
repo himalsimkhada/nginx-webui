@@ -564,7 +564,6 @@ def test_backup_restore_roundtrip(conf):
 
 
 def test_restore_traversal_ignored(conf):
-    blob = mgr.backup_data()
     from tarfile import TarInfo
     import io
     import tarfile
@@ -573,7 +572,7 @@ def test_restore_traversal_ignored(conf):
         info = TarInfo("nginx-config/../../escape.txt")
         info.size = 4
         tf.addfile(info, io.BytesIO(b"evil"))
-    outside = tmp = conf.parent / "escape.txt"
+    outside = conf.parent / "escape.txt"
     if outside.exists():
         outside.unlink()
     mgr.restore_backup(buf.getvalue(), apply_check=False)
