@@ -114,7 +114,7 @@ The features below are what the API provides; you use them through the
 | **Validation & control** | `nginx -t`, reload (`nginx -s reload`), restart (`systemctl restart nginx`, refused if `nginx -t` fails) — on the **host** nginx even when the API runs in a container. |
 | **Backup & restore** | One-click config tarball; restore validates with `nginx -t` and rolls back on failure. |
 | **Log viewer** | Tail nginx error/access logs with line-count control and text filtering. |
-| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
+| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal, which sends the acting user in `X-Webui-User` so this service logs who made each change. |
 | **Feather-light** | Flask, served by waitress. No build step, no Node.js, no database — ~40 MB RAM. |
 
 ---

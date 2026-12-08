@@ -26,7 +26,7 @@ API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
 MIN_TOKEN_LENGTH = 32
 PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
-VERSION = "2.0.0"  # the release workflow checks the git tag against this
+VERSION = "2.1.0"  # the release workflow checks the git tag against this
 
 app = Flask(__name__)
 # Backups are JSON with a base64 tarball; cap request bodies.
@@ -118,6 +118,20 @@ def protect_endpoints():
 @app.after_request
 def tally(resp):
     metrics.record_request_finished(resp.status_code)
+    return resp
+
+
+# The portal names the user acting in X-Webui-User. It is informational (the
+# token is the auth), but it puts who changed what into this service's log.
+_READ_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+@app.after_request
+def log_changes(resp):
+    if request.method in _READ_METHODS or request.url_rule is None or resp.status_code in (401, 503):
+        return resp
+    user = "".join(ch for ch in request.headers.get("X-Webui-User", "") if ch.isprintable())[:64]
+    log.info("%s %s -> %s by %s", request.method, request.path, resp.status_code, user or "(no user)")
     return resp
 
 

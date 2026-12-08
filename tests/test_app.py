@@ -425,3 +425,20 @@ def test_too_large_upload_is_json_413(client, monkeypatch):
     assert r.status_code == 413
     assert r.get_json()["ok"] is False
     assert "too large" in r.get_json()["error"]
+
+
+# ── Change log ──────────────────────────────────────────────────────────
+
+def test_changes_are_logged_with_the_portal_user(client, caplog):
+    _auth(client)
+    caplog.set_level("INFO", logger="nginx-webui")
+    client.post("/api/site", json={}, headers={"X-Webui-User": "olivia\x1b[2J"})
+    client.get("/api/sites", headers={"X-Webui-User": "olivia"})
+    lines = [r.getMessage() for r in caplog.records if r.name == "nginx-webui"]
+    assert lines == ["POST /api/site -> 400 by olivia[2J"]
+
+
+def test_refused_requests_are_not_logged_as_changes(client, caplog):
+    caplog.set_level("INFO", logger="nginx-webui")
+    client.post("/api/site", json={}, headers={"X-Webui-User": "mallory"})
+    assert not [r for r in caplog.records if "mallory" in r.getMessage()]
