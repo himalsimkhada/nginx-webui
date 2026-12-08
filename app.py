@@ -10,8 +10,6 @@ import hmac
 import json
 import logging
 import os
-import secrets
-import time
 
 from flask import Flask, Response, jsonify, request
 
@@ -20,22 +18,34 @@ import nginx_manager as mgr
 
 log = logging.getLogger("nginx-webui")
 
-WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
+# Who may call this API: the webui portal, which sends API_TOKEN as a bearer
+# token on every request. There is no human login here; people log in to the
+# portal, and the portal holds one token per backend.
+API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
-SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
+MIN_TOKEN_LENGTH = 32
 PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = SECRET_KEY or secrets.token_hex(32)
 # Backups are JSON with a base64 tarball; cap request bodies.
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
 
-if not WEBUI_PASSWORD:
-    if ALLOW_NO_AUTH:
+
+def _token_problem():
+    """Why the API cannot authenticate anyone, or None when it can."""
+    if not API_TOKEN:
+        return "API_TOKEN is not set"
+    if len(API_TOKEN) < MIN_TOKEN_LENGTH:
+        return f"API_TOKEN is shorter than {MIN_TOKEN_LENGTH} characters"
+    return None
+
+
+if _token_problem():
+    if ALLOW_NO_AUTH and not API_TOKEN:
         log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach this API controls nginx.")
     else:
-        log.error("WEBUI_PASSWORD is not set: the API will reject requests. "
-                  "Set WEBUI_PASSWORD, or ALLOW_NO_AUTH=true to run without a password.")
+        log.error("%s: the API will reject requests. Generate one with "
+                  "`openssl rand -hex 32` and add it to this service in the webui portal.", _token_problem())
 
 # Older releases stored pasted private keys in the store JSON (readable, and
 # returned by GET /api/ssl). Strip them and tighten key file permissions.
@@ -46,12 +56,14 @@ except Exception as e:  # never block startup on this
 
 metrics.set_ready(True)
 OPEN_PATHS = {"/healthz", "/readyz"}
-_login_failures = {}
-_login_locked_until = {}
-MAX_ATTEMPTS = int(os.environ.get("MAX_LOGIN_ATTEMPTS", "5"))
-LOCK_TIME = int(os.environ.get("LOCK_TIME", "900"))
-SESSION_LIFETIME = 1800  # seconds; matches the cookie max-age
-_sessions = {}           # token -> expiry timestamp
+
+
+def _bearer_ok():
+    scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+    value = value.strip()
+    if scheme.lower() != "bearer" or not value:
+        return False
+    return hmac.compare_digest(value.encode(), API_TOKEN.encode())
 
 
 @app.before_request
@@ -59,115 +71,22 @@ def protect_endpoints():
     metrics.record_request_started()
     if request.path in OPEN_PATHS:
         return None
-    if request.endpoint in ("api_login", "api_session"):
-        return None
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
+    problem = _token_problem()
+    if problem:
+        if ALLOW_NO_AUTH and not API_TOKEN:
             return None
-        return _err("Authentication is not configured: set WEBUI_PASSWORD "
-                    "(or ALLOW_NO_AUTH=true to run without one)", 503)
-    if not is_authenticated():
-        return _err("Unauthorized", 401)
+        return _err(f"Authentication is not configured: {problem} "
+                    "(or set ALLOW_NO_AUTH=true to run without one)", 503)
+    if not _bearer_ok():
+        resp = _err("Unauthorized: send the API token as 'Authorization: Bearer <token>'", 401)
+        resp.headers["WWW-Authenticate"] = "Bearer"
+        return resp
     return None
 
 
 @app.after_request
 def tally(resp):
     metrics.record_request_finished(resp.status_code)
-    return resp
-
-
-# ── Auth (shared: same WEBUI_PASSWORD as webui + other backends) ───────────
-
-def _client():
-    return request.remote_addr or "local"
-
-
-def _login_locked(cid):
-    until = _login_locked_until.get(cid, 0)
-    if until > time.time():
-        return int(until - time.time())
-    return 0
-
-
-def _prune_sessions(now=None):
-    now = now or time.time()
-    for tok in [t for t, exp in _sessions.items() if exp <= now]:
-        _sessions.pop(tok, None)
-
-
-def _session_cookie_ok():
-    """Each login gets its own random token that expires on the server too."""
-    tok = request.cookies.get("session", "")
-    if not tok:
-        return False
-    exp = _sessions.get(tok)
-    if not exp:
-        return False
-    if exp <= time.time():
-        _sessions.pop(tok, None)
-        return False
-    return True
-
-
-def session_auth():
-    """Return True when a valid session cookie is present."""
-    return _session_cookie_ok()
-
-
-def is_authenticated():
-    if not WEBUI_PASSWORD and ALLOW_NO_AUTH:
-        return True
-    return session_auth()
-
-
-@app.route("/api/session", methods=["GET"])
-def api_session():
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
-            return _ok({"auth": True, "auth_required": False})
-        return _ok({"auth": False, "auth_required": True, "configured": False})
-    return _ok({"auth": is_authenticated(), "auth_required": True})
-
-
-def _password_ok(candidate):
-    if not WEBUI_PASSWORD or not isinstance(candidate, str):
-        return False
-    return hmac.compare_digest(candidate.encode(), WEBUI_PASSWORD.encode())
-
-
-@app.route("/api/login", methods=["POST"])
-def api_login():
-    if not WEBUI_PASSWORD:
-        return _err("Authentication is not configured: set WEBUI_PASSWORD", 503)
-    cid = _client()
-    remaining = _login_locked(cid)
-    if remaining > 0:
-        return _err(f"Too many attempts, retry in {remaining}s", 429)
-    body = request.get_json(silent=True)
-    body = body if isinstance(body, dict) else {}
-    if _password_ok(request.headers.get("X-Realm-Password", body.get("password", ""))):
-        _login_failures.pop(cid, None)
-        _prune_sessions()
-        token = secrets.token_hex(32)
-        _sessions[token] = time.time() + SESSION_LIFETIME
-        resp = _ok({"auth": True, "remember": bool(body.get("remember"))})
-        resp.set_cookie("session", token, max_age=SESSION_LIFETIME, samesite="Lax", httponly=True)
-        return resp
-    _login_failures[cid] = _login_failures.get(cid, 0) + 1
-    if _login_failures[cid] >= MAX_ATTEMPTS:
-        _login_locked_until[cid] = time.time() + LOCK_TIME
-        _login_failures.pop(cid, None)
-        return _err(f"Too many failed attempts, retry in {LOCK_TIME}s", 429)
-    return _err("Unauthorized", 401)
-
-
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    # Revoke the token on the server, not just in the browser.
-    _sessions.pop(request.cookies.get("session", ""), None)
-    resp = _ok({"auth": False})
-    resp.delete_cookie("session")
     return resp
 
 
@@ -193,6 +112,12 @@ def api_metrics():
 @app.route("/api/metrics/portal", methods=["GET"])
 def api_metrics_portal():
     return _ok(metrics.summarize(metrics.metrics_text()))
+
+
+@app.route("/api/auth/check", methods=["GET"])
+def api_auth_check():
+    """Answers only past the token gate: lets the portal verify its token."""
+    return _ok({"auth": True, "service": "nginx-webui"})
 
 
 # ── nginx API ───────────────────────────────────────────────────────────────
@@ -408,5 +333,5 @@ def _err(error, code=400):
 
 
 if __name__ == "__main__":
-    print(f"nginx-webui API on :{PORT} (WEBUI_PASSWORD{' set' if WEBUI_PASSWORD else ' NOT set'})")
+    print(f"nginx-webui API on :{PORT} (API_TOKEN{' set' if API_TOKEN else ' NOT set'})")
     app.run(host="0.0.0.0", port=PORT)

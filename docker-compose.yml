@@ -11,11 +11,10 @@ services:
       # reach this API directly.
       - "${NGINX_WEBUI_BIND:-0.0.0.0}:8400:8400"
     environment:
-      # No defaults on purpose: without WEBUI_PASSWORD the API refuses
-      # requests (unless ALLOW_NO_AUTH=true); never a known password.
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
+      # No default on purpose: without API_TOKEN the API refuses requests
+      # (unless ALLOW_NO_AUTH=true); never a known token.
+      API_TOKEN: ${API_TOKEN:-}
       ALLOW_NO_AUTH: ${ALLOW_NO_AUTH:-false}
-      SECRET_KEY: ${SECRET_KEY:-}
       NGINX_CONF_DIR: /etc/nginx
       LOG_FILE: ${LOG_FILE:-}
       NGINX_STATUS_URL: ${NGINX_STATUS_URL:-}

@@ -55,6 +55,13 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/nginx-webui/main/inst
 
 ---
 
+> **Upgrading from 1.x:** the shared `WEBUI_PASSWORD` login is gone. This API
+> now accepts only its own token (`API_TOKEN`). Re-run `./install.sh`: it
+> generates the token and prints it. Then paste the token into this service on
+> the webui portal's *Services* page (webui 2.0 or later).
+
+---
+
 ## Table of Contents
 
 - [Why nginx-webui?](#why-nginx-webui)
@@ -105,7 +112,7 @@ The features below are what the API provides; you use them through the
 | **Validation & control** | `nginx -t`, reload (`nginx -s reload`), restart (`systemctl restart nginx`, refused if `nginx -t` fails) — on the **host** nginx even when the API runs in a container. |
 | **Backup & restore** | One-click config tarball; restore validates with `nginx -t` and rolls back on failure. |
 | **Log viewer** | Tail nginx error/access logs with line-count control and text filtering. |
-| **Access protection** | Shared password (`WEBUI_PASSWORD`), sessions that expire after 30 minutes and end on log-out, brute-force lockout (5 failures → 15 min block). |
+| **Access protection** | A per-service API token (`API_TOKEN`) that only the webui portal holds and sends as `Authorization: Bearer`. No human login here: people log in to the portal. |
 | **Feather-light** | Flask only. No build step, no Node.js, no database — ~40 MB RAM. |
 
 ---
@@ -206,8 +213,8 @@ Don't copy `.env.example` over the `.env` it wrote.
 
 ```bash
 cp .env.example .env
-# edit .env: set WEBUI_PASSWORD (same as the webui facade), a random SECRET_KEY
-# (openssl rand -hex 32), NGINX_CTL_URL=http://host.docker.internal:9401 and
+# edit .env: set API_TOKEN (openssl rand -hex 32; paste the same value into the
+# portal's Services page), NGINX_CTL_URL=http://host.docker.internal:9401 and
 # NGINX_CTL_TOKEN=<the AGENT_TOKEN from /etc/nginx-webui-agent.env>
 chmod 600 .env
 docker compose up -d
@@ -250,7 +257,7 @@ By hand:
 ```bash
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
-WEBUI_PASSWORD='your-password' SECRET_KEY='a-long-random-string' ./venv/bin/python app.py
+API_TOKEN="$(openssl rand -hex 32)" ./venv/bin/python app.py   # note the token for the portal
 ```
 
 As a boot-starting service (running as root, no sudo rules needed):
@@ -287,20 +294,19 @@ environment variables or the systemd `EnvironmentFile`:
 | `SSL_CERTS_DIR` | `$NGINX_CONF_DIR/ssl` | Where pasted PEM content is written |
 | `LOG_FILE` | *(auto)* | Log file to tail when journalctl isn't available (containers) |
 | `NGINX_TIMEOUT` | `10` | Command timeout (s) for nginx operations |
-| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Single shared password required to use the UI |
-| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
-| `SECRET_KEY` | *(random)* | Secret for signing; set a random value |
+| `API_TOKEN` | *(empty = API refuses requests)* | Bearer token the webui portal sends; at least 32 characters |
+| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a token on purpose (trusted networks only) |
 | `MAX_UPLOAD_MB` | `32` | Maximum request size (backups) |
-| `MAX_LOGIN_ATTEMPTS` / `LOCK_TIME` | `5` / `900` | Brute-force lockout config |
 
 **Status source priority:** `NGINX_CTL_URL` (host agent) → `NGINX_STATUS_URL`
 (HTTP probe) → local `/proc` + direct commands (bare-metal).
 
-> **Access protection:** set `WEBUI_PASSWORD` to require a password. The webui
-> facade logs in with the same shared password on its own, so you never type it
-> twice. Sessions expire after **30 minutes** and end on log-out. If the
-> variable is empty, the API returns 503 for everything until you set it (or set
-> `ALLOW_NO_AUTH=true` on purpose).
+> **Access protection:** every request except `/healthz` and `/readyz` must
+> carry `Authorization: Bearer <API_TOKEN>`. The installer generates the token
+> (and keeps it on re-runs) and prints it; paste it into this service's entry on
+> the webui portal's Services page. If `API_TOKEN` is empty or shorter than 32
+> characters, the API returns 503 for everything until you fix it (or set
+> `ALLOW_NO_AUTH=true` on purpose, with no token).
 
 ---
 
@@ -320,8 +326,8 @@ after restarting the service or `docker compose up -d`.
   interface. Allow only the machine running the webui facade, or set
   `NGINX_WEBUI_BIND` to `127.0.0.1` / `172.17.0.1` when the facade runs on this
   host. Anyone who gets in can rewrite every nginx site.
-- Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
-- Each login gets its own random session token that expires on the server after 30 minutes and is revoked on log-out; **brute-force lockout** (5 failed logins → 15 min block).
+- Authentication is a per-service bearer token (`API_TOKEN`, 32+ characters, compared in constant time). Only the webui portal holds it; there is no password login, no session and no user database here. A leaked token unlocks only this service: rotate it by changing `API_TOKEN` and the portal's entry.
+- The token travels in a header over plain HTTP. When the portal is on another machine, put TLS in front of port 8400 or keep the traffic on a private network.
 - No command runs through a shell. New site and certificate names are limited to letters, digits, `.`, `-` and `_`; form fields that become nginx directives (domain, upstream, cert/key paths, upload size, timeout) are validated so they can't add or break directives.
 - Pasted private keys are written only to `ssl/<name>/privkey.pem` with mode 600, are never stored in the certificate store JSON (mode 600 too), and are never returned by the API. Stores from older releases are cleaned up at startup.
 - Config file access is path-traversal safe and confined to `NGINX_CONF_DIR` (the `.env` being the single deliberate exception).
@@ -334,11 +340,16 @@ after restarting the service or `docker compose up -d`.
 
 ## API reference
 
+Every endpoint except `/healthz` and `/readyz` requires `Authorization: Bearer <API_TOKEN>`:
+
+```bash
+curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8400/api/status
+```
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/login` | Login (shared password) |
-| GET | `/api/session` | Auth state |
 | GET | `/api/system` | Service identity |
+| GET | `/api/auth/check` | Verify the token (the portal uses it) |
 | GET | `/api/status` | Version, pid, workers, config file |
 | GET · POST | `/api/check` | `nginx -t` validation |
 | GET · POST | `/api/control/check` | Alias of `/api/check` (same pattern as reload/restart) |
@@ -374,7 +385,7 @@ pytest                      # full suite, no nginx required (binary faked)
 The suite covers status + status-source priority, config editing (`nginx.conf`,
 sites, `.env`), reverse-proxy site create/edit with separate HTTP/HTTPS ports,
 SSL store with both file-path and pasted-PEM modes, backup/restore, the control
-agent path, auth + lockout, and the API. CI runs on GitHub Actions for every
+agent path, token auth, and the API. CI runs on GitHub Actions for every
 push and PR.
 
 ---

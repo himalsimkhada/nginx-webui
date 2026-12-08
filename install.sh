@@ -10,7 +10,8 @@
 #
 # Usage:  sudo ./install.sh   (or: ./install.sh --check | --help)
 # One-liner:  curl -fsSL https://raw.githubusercontent.com/himalsimkhada/nginx-webui/main/install.sh | bash
-# Headless:   NGINX_MODE=1 WEBUI_PASSWORD=x TARGET_DIR=~/nginx-webui curl -fsSL ... | bash
+# Headless:   NGINX_MODE=1 TARGET_DIR=~/nginx-webui curl -fsSL ... | bash
+#             (API_TOKEN=... reuses a token you already have; default: generate one)
 
 set -euo pipefail
 
@@ -60,16 +61,6 @@ read_input() {
   else
     die "No terminal available and \$$var was not set (${prompt%:}). Re-run from a terminal or set the env var."
   fi
-}
-
-read_input_silent() {
-  local var="$1" prompt="${2:-}"
-  if have_tty; then
-    read -r -s -p "$prompt" "$var" < /dev/tty
-  else
-    die "No terminal available for password input. Set WEBUI_PASSWORD=... and re-run."
-  fi
-  echo ""
 }
 
 # ── Self-bootstrap ────────────────────────────────────────────────────────
@@ -138,26 +129,39 @@ random_secret() {
   fi
 }
 
-ask_password() {
-  # Accepts WEBUI_PASSWORD from the environment (headless runs) or prompts.
-  if [ -z "${WEBUI_PASSWORD:-}" ]; then
-    WEBUI_PASSWORD=""
-    while [ -z "$WEBUI_PASSWORD" ]; do
-      read_input_silent WEBUI_PASSWORD "    Password (same as your webui dashboard): "
-      if [ -z "$WEBUI_PASSWORD" ]; then
-        warn "Password cannot be empty. Leaving it blank is not supported."
-      else
-        read_input_silent WEBUI_PASSWORD_CONFIRM "    Confirm password: "
-        if [ "$WEBUI_PASSWORD" != "$WEBUI_PASSWORD_CONFIRM" ]; then
-          warn "Passwords do not match. Try again."
-          WEBUI_PASSWORD=""
-        fi
-      fi
-    done
+env_value() {
+  # Prints KEY's value from an env file (empty when missing or unreadable).
+  local file="$1" key="$2"
+  sudo test -f "$file" 2>/dev/null || return 0
+  sudo sed -n "s/^${key}=//p" "$file" | tail -n1
+}
+
+ensure_api_token() {
+  # The webui portal authenticates to this API with a bearer token. Keep the
+  # token across re-runs so the portal keeps working; otherwise take
+  # API_TOKEN from the environment, or generate one.
+  local existing="$1"
+  if [ -n "${API_TOKEN:-}" ]; then
+    [ "${#API_TOKEN}" -ge 32 ] || die "API_TOKEN must be at least 32 characters (openssl rand -hex 32)."
+    ok "Using API_TOKEN from the environment"
+  elif [ -n "$existing" ] && [ "${#existing}" -ge 32 ]; then
+    API_TOKEN="$existing"
+    ok "Keeping the existing API token"
   else
-    ok "Using WEBUI_PASSWORD from the environment"
+    API_TOKEN="$(random_secret)"
+    ok "Generated a new API token"
   fi
-  SECRET_KEY="$(random_secret)"
+}
+
+show_token() {
+  local url="$1"
+  echo ""
+  info "Connect this API to the webui portal (Services page -> Add service):"
+  echo "    Type : nginx"
+  echo "    URL  : $url"
+  echo "    Token: $API_TOKEN"
+  echo ""
+  warn "Keep the token secret: it gives full control of nginx on this machine."
 }
 
 write_env_file() {
@@ -209,7 +213,8 @@ offer_webui_portal() {
     git clone --quiet --depth 1 "$WEBUI_REPO_URL" "$tgt"
   fi
   info "Running the webui dashboard installer (choose Docker or Manual mode)"
-  bash "$tgt/install.sh"
+  # Hand the token over so the portal is connected to this API from the start.
+  PORTAL_TOKEN_NGINX="$API_TOKEN" bash "$tgt/install.sh"
   ok "webui admin dashboard installed. Open http://localhost:${WEBUI_PORT}"
 }
 
@@ -413,10 +418,10 @@ mode_docker() {
   ensure_host_nginx
   ensure_host_agent
 
-  ask_password
+  ensure_api_token "$(env_value "$DIR/.env" API_TOKEN)"
   write_env_file <<EOF
-WEBUI_PASSWORD=$WEBUI_PASSWORD
-SECRET_KEY=$SECRET_KEY
+# Bearer token the webui portal sends; paste it into the portal's Services page.
+API_TOKEN=$API_TOKEN
 NGINX_WEBUI_PORT=8400
 NGINX_CONF_DIR=/etc/nginx
 SERVICE_NAME=nginx-webui
@@ -432,6 +437,7 @@ EOF
   check_container_reaches_agent
   ok "Deployed: API on http://localhost:8400 (no web pages; open it through the webui dashboard)"
   ok "The dashboard manages the HOST nginx (/etc/nginx mounted, agent on :9401)."
+  show_token "http://host.docker.internal:8400 (portal in Docker on this host) or http://<this-host>:8400"
 
   offer_webui_portal
 }
@@ -448,12 +454,11 @@ mode_manual() {
   "$DIR/venv/bin/pip" install -q -r "$DIR/requirements.txt"
   ok "Dependencies installed"
 
-  ask_password
-  info "Writing credentials to /etc/nginx-webui.env"
   local envout="/etc/nginx-webui.env"
+  ensure_api_token "$(env_value "$envout" API_TOKEN)"
+  info "Writing the API token to $envout"
   sudo tee "$envout" >/dev/null <<EOF
-WEBUI_PASSWORD=$WEBUI_PASSWORD
-SECRET_KEY=$SECRET_KEY
+API_TOKEN=$API_TOKEN
 EOF
   sudo chmod 600 "$envout"
 
@@ -483,6 +488,7 @@ EOF
   sudo systemctl restart nginx-webui
   ok "Deployed: API on http://localhost:8400 (no web pages; open it through the webui dashboard)"
   ok "Manage with: sudo systemctl status nginx-webui"
+  show_token "http://127.0.0.1:8400 (portal on this host) or http://<this-host>:8400"
 
   offer_webui_portal
 }
