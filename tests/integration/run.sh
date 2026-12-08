@@ -19,13 +19,22 @@ API="$BASE/api/v1"
 VERSION="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' app.py)"
 
 pass() { printf '  ok   %s\n' "$*"; }
-fail() { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+# On GitHub Actions, also report a failure as an error annotation: those are
+# readable on the run page (and through the API) without downloading logs.
+annotate() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  python3 -c 'import sys; t, m = sys.argv[1], sys.argv[2][-3500:]
+enc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+print("::error title=%s::%s" % (enc(t).replace(":", "%3A").replace(",", "%2C"), enc(m)))' "$1" "$2"
+}
+fail() { printf '  FAIL %s\n' "$*" >&2; annotate "integration test failed" "$*"; exit 1; }
 
 cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "--- container logs" >&2
     docker logs "$NAME" >&2 2>&1 || true
+    annotate "nginx-webui container log" "$(docker logs --tail 40 "$NAME" 2>&1 || echo 'no container')"
   fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   exit "$rc"
