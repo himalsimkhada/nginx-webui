@@ -346,13 +346,18 @@ after restarting the service or `docker compose up -d`.
 Every endpoint except `/healthz` and `/readyz` requires `Authorization: Bearer <API_TOKEN>`:
 
 ```bash
-curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8400/api/status
+curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8400/api/v1/status
 ```
+
+The API is versioned: the endpoints below are served under `/api/v1/...`
+(for example `/api/v1/status`). The unversioned `/api/...` paths are an alias
+of v1, kept for existing scripts. `GET /api/v1/info` reports the service's
+version, API version and capabilities.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/system` | Service identity |
-| GET | `/api/auth/check` | Verify the token (the portal uses it) |
+| GET | `/api/info` | Service type, version, API version and capabilities (the portal checks it; also verifies the token) |
 | GET | `/api/status` | Version, pid, workers, config file |
 | GET · POST | `/api/check` | `nginx -t` validation |
 | GET · POST | `/api/control/check` | Alias of `/api/check` (same pattern as reload/restart) |

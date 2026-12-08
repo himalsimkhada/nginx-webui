@@ -26,10 +26,34 @@ API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
 MIN_TOKEN_LENGTH = 32
 PORT = int(os.environ.get("NGINX_WEBUI_PORT", "8400"))
+VERSION = "2.0.0"
 
 app = Flask(__name__)
 # Backups are JSON with a base64 tarball; cap request bodies.
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
+
+
+# ── API versioning ──────────────────────────────────────────────────────────
+# The API is served at /api/v1/... (current version). The unversioned /api/...
+# paths are an alias of v1, kept so existing scripts keep working; a future
+# breaking change would become /api/v2 next to v1.
+API_VERSION = 1
+
+
+class _ApiVersionPrefix:
+    """WSGI middleware: route /api/v1/... to the /api/... routes."""
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if path == "/api/v1" or path.startswith("/api/v1/"):
+            environ["PATH_INFO"] = "/api" + path[len("/api/v1"):]
+        return self.wsgi_app(environ, start_response)
+
+
+app.wsgi_app = _ApiVersionPrefix(app.wsgi_app)
 
 
 @app.errorhandler(413)
@@ -144,10 +168,31 @@ def api_metrics_portal():
     return _ok(metrics.summarize(metrics.metrics_text()))
 
 
-@app.route("/api/auth/check", methods=["GET"])
-def api_auth_check():
-    """Answers only past the token gate: lets the portal verify its token."""
-    return _ok({"auth": True, "service": "nginx-webui"})
+# What this backend offers, for the portal's compatibility check. Add a
+# capability when adding a feature the portal may need to detect.
+CAPABILITIES = (
+    "status",
+    "control",
+    "config-files",
+    "sites",
+    "ssl-store",
+    "logs",
+    "backup",
+)
+
+
+@app.route("/api/info", methods=["GET"])
+def api_info():
+    """Service identity, versions and capabilities (behind the token, so a
+    200 also tells the portal its token works)."""
+    return _ok({
+        "service": "nginx-webui",
+        "type": "nginx",
+        "version": VERSION,
+        "api_version": API_VERSION,
+        "api_versions": [API_VERSION],
+        "capabilities": list(CAPABILITIES),
+    })
 
 
 # ── nginx API ───────────────────────────────────────────────────────────────
